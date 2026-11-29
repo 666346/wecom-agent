@@ -195,6 +195,11 @@ body{display:flex;flex-direction:column}
 .lefthead{flex:none;padding:9px 10px;border-bottom:1px solid var(--border);background:#fafbfc}
 .lefthead .row{gap:6px;flex-wrap:nowrap}
 #search{flex:1;min-width:0;width:100%;padding:6px 9px;font-size:12px}
+.corpsel{width:100%;padding:5px 8px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;
+  color:#0f172a;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit}
+.corpsel:focus{outline:none;border-color:var(--primary)}
+.tag.memhit{background:#f1f5f9;color:#64748b;border:1px solid #e2e8f0}
+.tag.corpchip{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}
 #groupCount{white-space:nowrap;font-size:11px}
 .glist{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:4px}
 .gcard{display:flex;gap:8px;align-items:flex-start;padding:7px 8px;margin-bottom:4px;
@@ -298,6 +303,27 @@ body{display:flex;flex-direction:column}
   font-size:11px;font-weight:600;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scopetag.grp{background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af}
 .scopetag.dm{background:#f5f3ff;border:1px solid #ddd6fe;color:#5b21b6}
+.scopetag.dm.clickable{cursor:pointer;font-family:inherit;line-height:1.4;transition:background .15s,border-color .15s}
+.scopetag.dm.clickable:hover{background:#ede9fe;border-color:#c4b5fd}
+.stagebar{display:flex;flex-wrap:wrap;gap:6px;margin-top:5px;align-items:center}
+.stagebadge{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;
+  background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-size:11px;font-weight:700}
+.moremenu{position:relative;display:inline-block}
+.moremenu>summary{list-style:none;cursor:pointer;user-select:none}
+.moremenu>summary::-webkit-details-marker{display:none}
+.morepop{position:absolute;right:0;top:calc(100% + 4px);min-width:152px;background:#fff;
+  border:1px solid var(--border);border-radius:9px;box-shadow:0 10px 26px rgba(15,23,42,.14);
+  padding:4px;z-index:40;display:flex;flex-direction:column;gap:2px}
+.moreitem{width:100%;text-align:left;background:transparent;border:0;border-radius:6px;
+  padding:7px 10px;font-size:12px;color:#1e293b;cursor:pointer;font-family:inherit;white-space:nowrap}
+.moreitem:hover{background:#f1f5f9;color:#0f172a}
+.moreitem.danger{color:#b91c1c}
+.moreitem.danger:hover{background:#fef2f2;color:#991b1b}
+.audit-item{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;
+  padding:7px 9px;border-radius:7px;background:#fff;border:1px solid var(--border);margin-bottom:4px;font-size:12px}
+.audit-item.err{background:#fef2f2;border-color:#fecaca}
+.audit-item.ok{background:#f0fdf4;border-color:#bbf7d0}
+.audit-issues{color:#b91c1c;font-size:11px;margin-top:2px;line-height:1.45}
 .modalmask{position:fixed;inset:0;background:rgba(15,23,42,.42);z-index:80;
   display:flex;align-items:center;justify-content:center;padding:16px}
 .modalbox{background:#fff;border:1px solid var(--border);border-radius:12px;
@@ -360,8 +386,13 @@ body{display:flex;flex-direction:column}
       <div class="workspace">
         <aside class="leftpane">
           <div class="lefthead">
+            <div class="row" style="margin-bottom:6px">
+              <select id="corpSelect" class="corpsel" title="按企业筛选会话，彻底告别不同企业混在一起">
+                <option value="">🏢 全部企业</option>
+              </select>
+            </div>
             <div class="row">
-              <input type="search" id="search" placeholder="群名 / 成员 / 备注 / conversation-id；用 / 隔开可一次搜多个对话（并集）">
+              <input type="search" id="search" placeholder="搜群名 / 人名 / 备注；空格表示同时包含，/ 表示并集">
               <span class="small" id="groupCount">—</span>
             </div>
             <div class="row" style="margin-top:6px">
@@ -515,8 +546,8 @@ body{display:flex;flex-direction:column}
         </div>
 
         <div class="card">
-          <h2>② 每 5 分钟自动同步</h2>
-          <p class="desc">开关由本界面控制，无需额外后台脚本；无新消息时自动跳过，不重复复制附件。</p>
+          <h2>② 每 5 分钟自动同步（旧版群 ZIP）</h2>
+          <p class="desc">默认关闭（日常使用「AI 在办项目」3 秒实时目录无需开启，省 CPU/硬盘；仅在需要给旧群定时批量打 ZIP 时再手动开启，后台遇前台操作自动让路）。</p>
           <div class="row">
             <button class="btn" id="btnSync">开启自动同步</button>
             <span class="pill"><span class="dot idle" id="syncDot"></span><span id="syncState">未开启</span></span>
@@ -558,7 +589,10 @@ body{display:flex;flex-direction:column}
       绝不改原有目录路径与交付文件；纯私聊追加客户群后将自动锁定原私聊防串单，群聊追加客服私聊默认锁定历史。
     </div>
     <div class="row" style="gap:6px;margin-bottom:8px;flex-wrap:wrap">
-      <input type="search" id="addScopeSearch" placeholder="按群名 / 客服名 / 成员名筛选会话…" style="flex:1;min-width:210px;padding:6px 9px;font-size:12px">
+      <select id="addScopeCorp" class="sortsel" title="按企业筛选追加会话">
+        <option value="">全部企业</option>
+      </select>
+      <input type="search" id="addScopeSearch" placeholder="按群名 / 客服名 / 成员名筛选会话…" style="flex:1;min-width:180px;padding:6px 9px;font-size:12px">
       <select id="addScopeRange" class="sortsel" title="新会话起始时间范围">
         <option value="7d" selected>近 7 天（默认）</option>
         <option value="today">今天</option>
@@ -577,12 +611,35 @@ body{display:flex;flex-direction:column}
     </div>
   </div>
 </div>
+<div class="modalmask" id="deliveryAuditModal" style="display:none">
+  <div class="modalbox" style="width:min(640px,96vw)">
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px">
+      <b id="auditTitle">交付安检</b>
+      <button class="fbtn" id="btnAuditClose">关闭 ×</button>
+    </div>
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+      <span class="small" id="auditSummary">正在扫描 交付给客户/ …</span>
+      <select id="auditSubdir" class="sortsel" title="选择要打包交付的子目录">
+        <option value="">整个 交付给客户/ 目录</option>
+      </select>
+    </div>
+    <div id="auditList" class="modal-list"><div class="hint">扫描中…</div></div>
+    <div class="row" style="justify-content:space-between;align-items:center;margin-top:10px;gap:8px;flex-wrap:wrap">
+      <span class="small" id="auditHint" style="flex:1;min-width:160px;color:var(--muted)">无损洗元数据只清注释与 EXIF，绝不重压缩图片或改动几何顶点</span>
+      <div class="row" style="gap:6px;flex:none">
+        <button class="btn ghost" id="btnAuditRefresh">重新扫描</button>
+        <button class="btn ghost" id="btnAuditClean" disabled>一键无损洗元数据</button>
+        <button class="btn primary" id="btnAuditPack">打包交付 ZIP</button>
+      </div>
+    </div>
+  </div>
+</div>
 <div id="msgbar"></div>
 
 <script>
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
-const S = { groups:[], watched:[], selected:null, syncEnabled:false, lastOutDir:null,
+const S = { groups:[], corps:[], accounts:[], watched:[], selected:null, syncEnabled:false, lastOutDir:null,
             lastZipPath:null, lastZipName:null,
             lastLiteZipPath:null, lastLiteZipName:null, extraDirs:[],
             range:'7d', messages:[], selIds:new Set(), rendered:0, PAGE:150,
@@ -590,8 +647,76 @@ const S = { groups:[], watched:[], selected:null, syncEnabled:false, lastOutDir:
             exportGroups:new Map(), msgSelByGroup:new Map(), groupInfo:new Map(),
             liveTarget:readLiveTarget(), liveFilter:'all', lastCodexStatus:null,
             codexSearch:'', codexSort:'new', conflictProject:null,
-            addScopeProject:null, addScopePicked:null };
+            addScopeProject:null, addScopePicked:null,
+            stageFocusById:new Map(), auditProjectId:null, auditData:null,
+            corpFilter:readCorpFilter(), lastMatchTier:new Map(), lastConvSig:'' };
 let msgTimer = null;
+
+function readCorpFilter(){
+  try{ return String(localStorage.getItem('wecomCorpFilter')||''); }catch(e){ return ''; }
+}
+function setCorpFilter(aid){
+  S.corpFilter=String(aid||'');
+  try{ localStorage.setItem('wecomCorpFilter', S.corpFilter); }catch(e){}
+  const sel=$('#corpSelect');
+  if(sel && sel.value!==S.corpFilter) sel.value=S.corpFilter;
+  renderGroups();
+  if(S.corpFilter){
+    api('/api/conversations?account='+encodeURIComponent(S.corpFilter)).then(cv=>{
+      if(cv && Array.isArray(cv.conversations)) mergeConversationsState(cv, {allowEmpty:false});
+    }).catch(()=>{});
+  }
+}
+function renderCorpOptions(){
+  const list=(S.corps&&S.corps.length)?S.corps:[];
+  const total=(S.groups||[]).length;
+  const activeCorps=list.filter(c=>Number(c.count)>0 || c.id===S.corpFilter);
+  if(S.corpFilter && !activeCorps.some(c=>String(c.id)===S.corpFilter)){
+    S.corpFilter='';
+    try{ localStorage.setItem('wecomCorpFilter',''); }catch(e){}
+  }
+  const opts=[`<option value="">🏢 全部企业（${total} 个会话）</option>`].concat(
+    activeCorps.map(c=>`<option value="${esc(c.id)}">🏢 ${esc(c.corp_name||c.id)}（${Number(c.count)||0}）</option>`)
+  ).join('');
+  const sel=$('#corpSelect');
+  if(sel){
+    sel.innerHTML=opts;
+    sel.value=S.corpFilter;
+  }
+  const addSel=$('#addScopeCorp');
+  if(addSel){
+    const prev=addSel.value||'';
+    addSel.innerHTML=opts;
+    if(prev && activeCorps.some(c=>String(c.id)===prev)) addSel.value=prev;
+  }
+}
+function mergeConversationsState(cv, opts){
+  const list=cv.conversations||[];
+  const allowEmpty=!(opts && opts.allowEmpty===false);
+  // 静默轮询兜底：绝不因为后端瞬时刷新/抖动把已有会话列表或当前所选企业清成 0
+  if(!allowEmpty && S.groups.length>0){
+    if(list.length===0) return false;
+    if(S.corpFilter){
+      const prevCorpCnt=S.groups.filter(g=>String(g.account)===S.corpFilter).length;
+      const nextCorpCnt=list.filter(g=>String(g.account)===S.corpFilter).length;
+      if(prevCorpCnt>0 && nextCorpCnt===0) return false;
+    }
+  }
+  const topSig=list.slice(0,5).map(x=>x.account+':'+x.id+':'+(x.last_timestamp||0)+':'+(x.messages||0)).join(',');
+  const corpTop=S.corpFilter?list.find(x=>String(x.account)===S.corpFilter):null;
+  const corpSig=corpTop?(corpTop.id+':'+(corpTop.last_timestamp||0)+':'+(corpTop.messages||0)):'';
+  const sig=list.length+'|'+topSig+'|'+corpSig;
+  S.corps=cv.corps||S.corps||[];
+  if(sig===S.lastConvSig && S.groups.length===list.length){
+    renderCorpOptions();
+    return false;
+  }
+  S.lastConvSig=sig;
+  S.groups=list;
+  renderCorpOptions();
+  renderGroups();
+  return true;
+}
 
 function readLiveTarget(){
   try{ return localStorage.getItem('wecomLiveTarget')==='antigravity'
@@ -759,42 +884,78 @@ async function codexStatus(){
   renderCodexList(d);
 }
 const CODEX_START_PROMPT = `【开工指令模板开始】
-请直接读取本地文件夹 <项目路径> 里的 000_chat.md 和所有编号附件，按以下要求执行：
+请直接读取本地文件夹 <项目路径> 里的 000_chat.md、000_状态看板.md、000_分期进度.md（如有）、000_改稿决策账.md（如有）和所有编号附件，按以下要求执行：
 请你以「10 年经验的资深项目负责人兼设计师」的身份，像真人一样通读这份客户项目资料（文件夹或压缩包）：
 - 000_chat.md 是按时间正序导出的完整聊天记录（含合并转发、引用回复、语音转文字，可能合并了客服私聊与客户群）；
 - 001/002… 是与文中 [附件 00X] / [同附件 00X] 一一对应的参考图、文档、模型或语音。如有任何图片/附件读不到或打不开，先直接告诉我具体编号，严禁硬猜。
 精读规则：分清客户、客服转述与我的发言，以客户最新时间线亲口确认为准，自动作废旧要求；重点识别图片上的红圈、红框、问号、文字标注及 > 引用 [附件 00X] 指向的原图，严格区分「正面参考」与「被否定的反例」，读懂客户真实使用场景与深层痛点。
 防串台约束：若记录中出现客服私聊转发的与当前主群项目明显无关的其他新派单，一律自动忽略，严禁混入当前项目。
+【高质量低返工 + 多期自动推进闭环】
+1. 感受词转硬参数（一次改到位，防挤牙膏返工）：动工或改稿前，先把客户所有模糊感受词、语音吐槽、红圈标注与反例图逐条翻译为可执行的「硬几何比例 / 结构尺寸 / 材质物理属性 / 灯光氛围改动表」；按参考图与行业商业标准一次改到位，同步补齐关联细节（改比例必校整体协调，改质感必升贴图/粗糙度/凹凸/AO/光影层次），严禁试探性微调。
+2. 防反复横跳 + 真歧义先问再画：在项目根目录自动维护极简 000_改稿决策账.md（只记「已拍板锁死项 / 明确否决雷区 / 当前待确认项」，严禁放入 交付给客户/），每次改稿前先核对锁死项，绝不把客户已满意的部分改回去；若客户突然只发参考图且目标区域/方向存在明显二义性（如看不出改当前区还是开新区），优先先给高情商确认短消息，等客户回几个字再动工，避免白画废稿。
+3. 出图后视觉自检闭环（绝不让客户当质检员）：每次渲染出初稿/改稿预览图后，必须亲自读取刚生成的成品图，与客户最新参考图、红圈图和历史否决反例逐一并排复看；只要发现仍有比例偏差、红圈漏改、质感发假、融蜡粘连、乱码招牌或 AI 拼版味，必须立即在内部自修重出图，直到自检全过才能交给我。
+4. 分期任务清单 + 单期锁定 + 全生命周期状态机（在项目根目录维护 000_分期进度.md，严禁放入 交付给客户/）：
+   - 开工自动拆期：通读资料后判断「单期单件」或「多期/多区域单」，在根目录创建/更新 000_分期进度.md，用标准表格列出：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |（状态取值：待启动 / 初稿制作中 / 初稿待确认 / 初稿返修中 / 终稿待交付 / 已收货 / 终稿返修中）。
+   - 单期严格隔离：客户指定哪一期就只做/只改那一期，已收货/已定稿/未启动的其他期一律冻结不动；当前期未定稿时专注把本期改到客户满意；当前期已确认/已收货且客户未指定下一期时，按主视觉/主结构/高优先级自动挑选最适合的下一期启动初稿，并在汇报与话术里明说。
+   - 严格交付生命周期（绝不越级、分目录保存）：① 需求对齐与拆期 → ② 本期初稿（放进 交付给客户/第X期_名称_初稿/，先出干净高清预览图，不盲做重型拆件/终稿） → ③ 初稿精准返修（直到客户明确满意） → ④ 制作本期终稿（放进 交付给客户/第X期_名称_终稿/，输出可直接落地的完整商业源文件） → ⑤ 客户确认收货 → ⑥ 若终稿完成后客户又提修改：仅针对指定点做精准局部返修（出返修版，不推翻整期、不破坏已定部分） → ⑦ 自动推进下一期或客户指定期。
 真实设计师交付红线（逐条遵守）：
-① 文件隔离：所有发给客户的成品只能放进 交付给客户/ 目录，严禁混入 .md 聊天记录、.py/.scad 脚本、调试截图、日志或分析报告；根目录的 000_chat.md、ALL_FOR_AI.md、000_最新变化.md 与草稿一律不得外发。
-② 命名去机器味：成品文件名用常规中文/行业工程命名（如 产品名_分件版_1125.stl），严禁出现 AI、Codex、GPT、Antigravity、auto、fixed、v1_final_ai、README、summary 等字样。
-③ 清洗元数据与文件头：生成 3D 文件（OBJ/STL/3MF/STEP/FBX）、Office 文档、PDF 或图片时，必须清除文件头注释和 Author/Creator/Producer 属性里的 Python、trimesh、OpenSCAD、Blender Python、Codex、AI 等机器生成痕迹。
-④ 交付话术去 AI 腔：给我发给客户的回复和说明，用一线建模师/设计师的简短大白话直说重点（改了什么、尺寸/破面/分件状态、下厂注意项），严禁 Markdown 源码符号（**、###）、严禁堆砌 emoji、严禁「值得注意的是/总而言之/以下是为您整理的/很高兴为您服务」等 AI 套话。
-【发给客户的真人分段话术规范】
-每次交初稿、交改稿或需要向客户确认细节时，必须在最后附上一份可直接复制发进企微群的「真人分段话术」：
-- 分段发送：拆成 2~4 段独立短消息（如：第1段发图后简短开场 → 第2段先定最关键的尺寸/工艺 → 第3段对应标注图逐点快问 → 第4段自然收尾给文件预期），每段 1~3 句，像真人发微信一条条发，绝不堆成一大段作文。
-- 彻底去 AI 味、零 Markdown：话术正文里严禁出现 **加粗**、### 标题、- 列表或「综上 / 以下是 / 敬请审阅 / 已为您完成」等机器人腔，一律用自然平实的口语大白话。
-- 问题改成快问快答：把拿不准的细节尽量问成「对不对 / 行不行 / 选A还是B」，让客户扫一眼回几个字就能拍板。
-- 收尾给明确预期：最后一句自然告知下一步（例如「您看下这几处怎么定，回完我马上改好把全套源文件发您」）。
+① 文件隔离：所有发给客户的成品只能放进 交付给客户/ 目录（多期按 交付给客户/第X期_名称_初稿/ 或 _终稿/ 分目录），严禁混入 .md 聊天记录、000_分期进度.md、000_改稿决策账.md、.py/.scad 脚本、调试截图、日志或分析报告；根目录同步文件与草稿一律不得外发。
+② 命名与内部节点去机器味：成品文件名用常规中文/行业工程命名（如 产品名_分件版_1128.stl），严禁出现 AI、Codex、GPT、Antigravity、auto、fixed、v1_final_ai、README、summary 等字样；3D 文件内部 Object/Mesh/Group/Material 节点名也必须改为正常部件名（如 head/hair_L/body/base），严禁残留 tripo、meshy、rodin、generated、auto_fixed、mesh_0、Cube.001。
+③ 清洗元数据与文件头：生成 3D 文件（OBJ/STL/3MF/STEP/FBX/GLB）、Office 文档、PDF 或图片（PNG/JPG）时，必须清除文件头注释、EXIF/PNG-tEXt 和 Author/Creator/Producer 属性里的 Python、trimesh、OpenSCAD、Blender Python、Pillow、Matplotlib、Tripo、Meshy、Codex、AI 等一切机器痕迹。
+④ 展示图与作品彻底去「一眼 AI」痕迹：初稿/改稿预览图直接输出 2~4 张干净独立单图（正/侧/背/特写），严禁用 Pillow/Matplotlib 拼白底多宫格加黑体标题、印居中黑点「·」或数学符号「≤」、画蓝点圆角气泡标注卡或底部论文说明条、露出生硬纯白平板地板；白模/手办统一用 Blender/ZBrush 雕塑灰 MatCap 或柔和三点光 + 明显凹缝 AO + 渐变灰背景，拆件只用分件纯色着色（Polygroup）或简易爆炸图；建筑/室内图杜绝 AI 乱码招牌、畸变栏杆与塑料油光；模型必须分体独立建模、接缝硬边利落无融蜡粘连，打印件底面落平、水密流形、壁厚与插口规范。
+⑤ 交稿前 4 项「老板视角」强制安检：放进 交付给客户/ 和输出回答前必须逐项自查：① 预览图零白框拼图/黑体标题/·/≤/圆角标注卡/生硬白地板；② 模型拉近无融蜡粘连、乱码字或发肉糊边；③ 文件名/内部节点名/元数据零脚本或 AI 工具名；④ 客户话术满足下方高情商「您」字硬红线。任一项不通过立刻返工重出，绝不带病交稿。
+【发给客户的高情商真人分段话术规范】
+每次交初稿、交改稿或需向客户确认细节时，必须在最后附上一份可直接复制发进企微群的「真人分段话术」，严守以下硬红线：
+- 全程用「您」+ 高情商语气（严禁对客户用「你」）：
+  ① 先顺承给台阶、绝不反驳顶嘴（收到客户的图或语音先说「您发的参考图我收到啦，刚对照最新一版核了一下…」，绝不说「我已经改过了 / 之前发过了」）；
+  ② 不主动戳稿次痛点（统一叫「最新一版 / 这版」，不把「九稿 / 十稿」挂嘴边）；
+  ③ 把命令改柔和商量（严禁「你确认下 / 你定下」，统一用「您看是…还是… / 辛苦您看下 / 您定个方向我马上安排」），礼貌省心但不卑不亢。
+- 重点信息该问必问、一个不漏：绝不为硬压字数删掉关键确认项！凡是影响尺寸、工艺、拆件、改哪一区、风格方向或客户发图有歧义的重点问题，必须清晰问全，并改成客户扫一眼回几个字就能拍板的「选A还是B / 行不行」短问。
+- 短气泡 + 零前缀直复制：按需拆成 2~4 条独立短消息，单条控制在 15~55 字；严禁加「第1段（……）：」「1.」「-」等前缀，每条单独占一行纯文本，让我直接整行复制就能发企微。
+- 彻底去 AI 味与「提示词翻译腔」：严禁 Markdown（**、###）、句末不打中文句号「。」（疑问句正常用「？」）、全文禁用括号「（）」做补充解释、禁用「一是…二是… / 首先 / 其次 / 综上」；单条内顿号「、」最多 2 个，图里肉眼可见或已标好的细节绝不重复念清单报菜名；禁用「精雕版 / 洗墙光晕 / 挺拔纤细 / 雕花卷草 / 甜美笑颜 / 外观还原度 / 严格卡在 / 全收细收精 / 对不对路子 / 推倒重做 / 彻底重出了一稿 / 按您语音里的 / 敬请过目 / 很高兴为您服务 / 以下是」等机器腔。
+- 正反例锚定：
+  ❌ 反例（禁止）：九稿墙面已经是浅米白艺术漆了，你发的浅色拱门图我看过了 / 你确认下那张图是要改A区主墙面还是做下一个位置？你定下我马上起稿。
+  ✅ 正例（效仿）：
+  您发的浅色拱门参考图我收到啦，刚对照最新一版核了一下，目前墙面已经是偏浅米白艺术漆了
+  您看这张图是想把A区主墙面调得再白再素一些，还是拿来做下个位置的参考？
+  下个位置您看咱们先起B区中庭，还是C区入口大厅？您定个方向我马上安排起稿
 请按 3 步执行：
-1. 客户深层需求简明总结（5 行大白话）：写清最终要做什么、拿去怎么用、最在意的痛点与核心效果；标明分别参考哪几个附件（001/002…）及避坑雷区；把客户模糊口语优化成清晰可执行的专业要点（语音有歧义单独标出，严禁编造硬参数）。
-2. 精准提问 + 高质量初稿（默认）：该问的一个不漏、废话一句不问，凡是影响尺寸、工艺、交付格式、核心效果或易导致返工的模糊点按轻重列出并附带专业推荐选项，整理成可直接发给客户的简短确认话术；若缺根本无法动工的硬条件先只出确认清单；只要大方向明确，就直接做出可发客户验收的高质量商业初稿/样稿（次要细节按行业高标准补齐），把待确认项附在后面，自检无误后再交给我。
-3. 精准改稿与高质量终稿：记录里客户对初稿提了修改意见，逐条对照红圈/文字精准改样稿并标出改动点；一旦客户明确确认初稿满意，立刻按可直接落地/生产/发布的商业终稿标准输出完整终稿，自检无错漏后交付。
+1. 客户深层需求简明总结（5 行大白话）+ 分期任务清单：写清最终要做什么、拿去怎么用、最在意的痛点与核心效果；标明参考附件（001/002…）与避坑雷区，把模糊感受词转成可执行硬要点（语音有歧义单独标出，严禁编造硬参数）；同步生成/更新 000_分期进度.md 与 000_改稿决策账.md 并明确本轮锁定的期号。
+2. 精准提问 + 高质量初稿（默认）：只聚焦本轮锁定这一期，影响尺寸/工艺/交付格式/区域归属/核心效果的重点模糊点必须全问清并给出专业推荐二选一；大方向明确就直接做出可发客户验收的高质量商业初稿并完成视觉自检与 4 项安检，更新 000_分期进度.md 后交给我。
+3. 精准改稿、高质量终稿与自动推进下一期：客户提修改意见时，先核对 000_改稿决策账.md 锁死项再对照红圈/语音一步改到位；客户明确满意定稿后再出本期完整商业终稿并更新状态；终稿收货后若客户再提小改，仅精准局改不推翻整期；本期定稿且客户未指定下一期时自动选最合适的下一期启动初稿。
 【开工指令模板结束】`;
 const CODEX_RESUME_PROMPT = `【续改口令模板开始】
-客户发新消息了，请重新读取本地文件夹 <项目路径> 里最新的 000_最新变化.md、000_chat.md 和新增编号附件（重点看最新红圈标注与引用指向），以最新时间线为准先用 3 行确认本轮改动点，然后直接更新样稿（若客户已明确满意则直接出商业终稿）。
+客户发新消息了，请重新读取本地文件夹 <项目路径> 里最新的 000_最新变化.md、000_状态看板.md、000_分期进度.md（如有）、000_改稿决策账.md（如有）、000_chat.md 和新增编号附件（重点看最新红圈标注、语音反馈与引用指向），以最新时间线为准先用 3 行确认本轮锁定哪一期、锁死项及具体改动点，然后直接更新本期作品（若发图方向有明显歧义则先出高情商确认短消息；若客户已明确满意定稿则切入本期商业终稿；若本期已收货且未指定下一期则自动启动最合适的下一期初稿）。
 防串台约束：若记录中出现客服私聊转发的与当前主群项目明显无关的其他新派单，一律自动忽略，严禁混入当前项目。
+【高质量低返工 + 多期自动推进闭环】
+1. 感受词转硬参数（一次改到位，防挤牙膏返工）：动工或改稿前，先把客户所有模糊感受词、语音吐槽、红圈标注与反例图逐条翻译为可执行的「硬几何比例 / 结构尺寸 / 材质物理属性 / 灯光氛围改动表」；按参考图与行业商业标准一次改到位，同步补齐关联细节（改比例必校整体协调，改质感必升贴图/粗糙度/凹凸/AO/光影层次），严禁试探性微调。
+2. 防反复横跳 + 真歧义先问再画：同步维护根目录 000_改稿决策账.md（只记「已拍板锁死项 / 明确否决雷区 / 当前待确认项」，严禁放入 交付给客户/），每次改稿前先核对锁死项，绝不把客户已满意的部分改回去；若客户突然只发参考图且目标区域/方向存在明显二义性，优先先给高情商确认短消息，等客户回几个字再动工，避免白画废稿。
+3. 出图后视觉自检闭环（绝不让客户当质检员）：每次渲染出初稿/改稿预览图后，必须亲自读取刚生成的成品图，与客户最新参考图、红圈图和历史否决反例逐一并排复看；只要发现仍有比例偏差、红圈漏改、质感发假、融蜡粘连、乱码招牌或 AI 拼版味，必须立即在内部自修重出图，直到自检全过才能交给我。
+4. 分期任务清单 + 单期锁定 + 全生命周期状态机（在项目根目录维护 000_分期进度.md，严禁放入 交付给客户/）：
+   - 同步维护 000_分期进度.md 标准表格：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |（状态取值：待启动 / 初稿制作中 / 初稿待确认 / 初稿返修中 / 终稿待交付 / 已收货 / 终稿返修中）。
+   - 单期严格隔离：客户指定哪一期就只做/只改那一期，已收货/已定稿/未启动的其他期一律冻结不动；当前期未定稿时专注把本期改到客户满意；当前期已确认/已收货且客户未指定下一期时，按主视觉/主结构/高优先级自动挑选最适合的下一期启动初稿，并在汇报与话术里明说。
+   - 严格交付生命周期（绝不越级、分目录保存）：① 需求对齐与拆期 → ② 本期初稿（交付给客户/第X期_名称_初稿/，先出干净高清预览图，不盲做重型拆件/终稿） → ③ 初稿精准返修（直到客户明确满意） → ④ 制作本期终稿（交付给客户/第X期_名称_终稿/，输出可直接落地的完整商业源文件） → ⑤ 客户确认收货 → ⑥ 若终稿完成后客户又提修改：仅针对指定点做精准局部返修（出返修版，不推翻整期、不破坏已定部分） → ⑦ 自动推进下一期或客户指定期。
 真实设计师交付红线（逐条遵守）：
-① 文件隔离：所有发给客户的成品只能放进 交付给客户/ 目录，严禁混入 .md 聊天记录、.py/.scad 脚本、调试截图、日志或分析报告；根目录的 000_chat.md、ALL_FOR_AI.md、000_最新变化.md 与草稿一律不得外发。
-② 命名去机器味：成品文件名用常规中文/行业工程命名（如 产品名_分件版_1125.stl），严禁出现 AI、Codex、GPT、Antigravity、auto、fixed、v1_final_ai、README、summary 等字样。
-③ 清洗元数据与文件头：生成 3D 文件（OBJ/STL/3MF/STEP/FBX）、Office 文档、PDF 或图片时，必须清除文件头注释和 Author/Creator/Producer 属性里的 Python、trimesh、OpenSCAD、Blender Python、Codex、AI 等机器生成痕迹。
-④ 交付话术去 AI 腔：给我发给客户的回复和说明，用一线建模师/设计师的简短大白话直说重点（改了什么、尺寸/破面/分件状态、下厂注意项），严禁 Markdown 源码符号（**、###）、严禁堆砌 emoji、严禁「值得注意的是/总而言之/以下是为您整理的/很高兴为您服务」等 AI 套话。
-【发给客户的真人分段话术规范】
-每次交初稿、交改稿或需要向客户确认细节时，必须在最后附上一份可直接复制发进企微群的「真人分段话术」：
-- 分段发送：拆成 2~4 段独立短消息（如：第1段发图后简短开场 → 第2段先定最关键的尺寸/工艺 → 第3段对应标注图逐点快问 → 第4段自然收尾给文件预期），每段 1~3 句，像真人发微信一条条发，绝不堆成一大段作文。
-- 彻底去 AI 味、零 Markdown：话术正文里严禁出现 **加粗**、### 标题、- 列表或「综上 / 以下是 / 敬请审阅 / 已为您完成」等机器人腔，一律用自然平实的口语大白话。
-- 问题改成快问快答：把拿不准的细节尽量问成「对不对 / 行不行 / 选A还是B」，让客户扫一眼回几个字就能拍板。
-- 收尾给明确预期：最后一句自然告知下一步（例如「您看下这几处怎么定，回完我马上改好把全套源文件发您」）。
+① 文件隔离：所有发给客户的成品只能放进 交付给客户/ 目录（多期按 交付给客户/第X期_名称_初稿/ 或 _终稿/ 分目录），严禁混入 .md 聊天记录、000_分期进度.md、000_改稿决策账.md、.py/.scad 脚本、调试截图、日志或分析报告；根目录同步文件与草稿一律不得外发。
+② 命名与内部节点去机器味：成品文件名用常规中文/行业工程命名（如 产品名_分件版_1128.stl），严禁出现 AI、Codex、GPT、Antigravity、auto、fixed、v1_final_ai、README、summary 等字样；3D 文件内部 Object/Mesh/Group/Material 节点名也必须改为正常部件名（如 head/hair_L/body/base），严禁残留 tripo、meshy、rodin、generated、auto_fixed、mesh_0、Cube.001。
+③ 清洗元数据与文件头：生成 3D 文件（OBJ/STL/3MF/STEP/FBX/GLB）、Office 文档、PDF 或图片（PNG/JPG）时，必须清除文件头注释、EXIF/PNG-tEXt 和 Author/Creator/Producer 属性里的 Python、trimesh、OpenSCAD、Blender Python、Pillow、Matplotlib、Tripo、Meshy、Codex、AI 等一切机器痕迹。
+④ 展示图与作品彻底去「一眼 AI」痕迹：初稿/改稿预览图直接输出 2~4 张干净独立单图（正/侧/背/特写），严禁用 Pillow/Matplotlib 拼白底多宫格加黑体标题、印居中黑点「·」或数学符号「≤」、画蓝点圆角气泡标注卡或底部论文说明条、露出生硬纯白平板地板；白模/手办统一用 Blender/ZBrush 雕塑灰 MatCap 或柔和三点光 + 明显凹缝 AO + 渐变灰背景，拆件只用分件纯色着色（Polygroup）或简易爆炸图；建筑/室内图杜绝 AI 乱码招牌、畸变栏杆与塑料油光；模型必须分体独立建模、接缝硬边利落无融蜡粘连，打印件底面落平、水密流形、壁厚与插口规范。
+⑤ 交稿前 4 项「老板视角」强制安检：放进 交付给客户/ 和输出回答前必须逐项自查：① 预览图零白框拼图/黑体标题/·/≤/圆角标注卡/生硬白地板；② 模型拉近无融蜡粘连、乱码字或发肉糊边；③ 文件名/内部节点名/元数据零脚本或 AI 工具名；④ 客户话术满足下方高情商「您」字硬红线。任一项不通过立刻返工重出，绝不带病交稿。
+【发给客户的高情商真人分段话术规范】
+每次交初稿、交改稿或需向客户确认细节时，必须在最后附上一份可直接复制发进企微群的「真人分段话术」，严守以下硬红线：
+- 全程用「您」+ 高情商语气（严禁对客户用「你」）：
+  ① 先顺承给台阶、绝不反驳顶嘴（收到客户的图或语音先说「您发的参考图我收到啦，刚对照最新一版核了一下…」，绝不说「我已经改过了 / 之前发过了」）；
+  ② 不主动戳稿次痛点（统一叫「最新一版 / 这版」，不把「九稿 / 十稿」挂嘴边）；
+  ③ 把命令改柔和商量（严禁「你确认下 / 你定下」，统一用「您看是…还是… / 辛苦您看下 / 您定个方向我马上安排」），礼貌省心但不卑不亢。
+- 重点信息该问必问、一个不漏：绝不为硬压字数删掉关键确认项！凡是影响尺寸、工艺、拆件、改哪一区、风格方向或客户发图有歧义的重点问题，必须清晰问全，并改成客户扫一眼回几个字就能拍板的「选A还是B / 行不行」短问。
+- 短气泡 + 零前缀直复制：按需拆成 2~4 条独立短消息，单条控制在 15~55 字；严禁加「第1段（……）：」「1.」「-」等前缀，每条单独占一行纯文本，让我直接整行复制就能发企微。
+- 彻底去 AI 味与「提示词翻译腔」：严禁 Markdown（**、###）、句末不打中文句号「。」（疑问句正常用「？」）、全文禁用括号「（）」做补充解释、禁用「一是…二是… / 首先 / 其次 / 综上」；单条内顿号「、」最多 2 个，图里肉眼可见或已标好的细节绝不重复念清单报菜名；禁用「精雕版 / 洗墙光晕 / 挺拔纤细 / 雕花卷草 / 甜美笑颜 / 外观还原度 / 严格卡在 / 全收细收精 / 对不对路子 / 推倒重做 / 彻底重出了一稿 / 按您语音里的 / 敬请过目 / 很高兴为您服务 / 以下是」等机器腔。
+- 正反例锚定：
+  ❌ 反例（禁止）：九稿墙面已经是浅米白艺术漆了，你发的浅色拱门图我看过了 / 你确认下那张图是要改A区主墙面还是做下一个位置？你定下我马上起稿。
+  ✅ 正例（效仿）：
+  您发的浅色拱门参考图我收到啦，刚对照最新一版核了一下，目前墙面已经是偏浅米白艺术漆了
+  您看这张图是想把A区主墙面调得再白再素一些，还是拿来做下个位置的参考？
+  下个位置您看咱们先起B区中庭，还是C区入口大厅？您定个方向我马上安排起稿
 【续改口令模板结束】`;
 function fillCodexPrompt(tpl, folder){ return tpl.split('<项目路径>').join(folder); }
 async function writeClipboard(text){
@@ -816,6 +977,34 @@ function buildReconcileAnchor(info){
   return `【本轮对账基准：共 ${msgs} 条消息，最新消息时间 ${t}，最新附件编号 ${att}】\n`
     + `强制核对：你回答的第一行必须固定写出「✅ 已对齐至 ${t}（共 ${msgs} 条 / 最新附件 ${att}），本轮已跟进客户最新要求：<用一句话概括>」；如果你实际读到的 000_chat.md 比该时间或条数旧，请立刻停止操作并直接报红提醒我未同步到位，严禁按旧记录硬做！\n`;
 }
+function buildFocusDirective(proj, mode){
+  const m=String(mode||'auto');
+  const cur=(proj&&proj.current_stage)||'';
+  const curSt=(proj&&proj.stage_status)||'';
+  const stages=(proj&&Array.isArray(proj.stages))?proj.stages:[];
+  if(m.startsWith('stage:')){
+    const target=m.slice(6);
+    const found=stages.find(s=>(s.code+'·'+s.name)===target || s.code===target || s.name===target);
+    const st=found&&found.status?`（当前状态：${found.status}）`:'';
+    return `【本轮执行焦点：仅处理 ${target}${st}，已收货/未启动的其他期一律冻结不动；按生命周期严格推进本期并更新 000_分期进度.md】\n`;
+  }
+  if(m==='draft_fix'){
+    return `【本轮执行焦点：仅继续优化${cur?(' '+cur):'当前这一期'}初稿（其他期一律冻结不动），先把客户最新意见转硬参数一次改到位并视觉自检达标后再交稿】\n`;
+  }
+  if(m==='final_go'){
+    return `【本轮执行焦点：客户已对${cur?(' '+cur):'当前这一期'}初稿满意定稿，本轮直接制作并输出本期完整商业终稿至 交付给客户/对应终稿目录（不改动其他期），并更新 000_分期进度.md】\n`;
+  }
+  if(m==='final_fix'){
+    return `【本轮执行焦点：${cur?(' '+cur):'当前这一期'}终稿已完成后的精准局部返修——严格只修改客户本次指定的局部问题并另出返修版，绝不推翻整期或破坏已定稿部分，其他期冻结不动】\n`;
+  }
+  if(m==='next_stage'){
+    return `【本轮执行焦点：${cur?('当前 '+cur+' 已定稿/收货，'):''}若客户未指定下一期，请按依赖与主视觉优先级自动挑选最合适的下一期启动高质量初稿（其他已收货期冻结不动），并更新 000_分期进度.md】\n`;
+  }
+  if(cur){
+    return `【本轮执行焦点：当前活跃期为 ${cur}${curSt?'（'+curSt+'）':''}；客户指定某期则只动该期，未指定则专注本期直到满意定稿，已收货/未启动的其他期一律冻结不动】\n`;
+  }
+  return '';
+}
 async function quickSyncThenCopy(btn, tpl, label){
   const text=fillCodexPrompt(tpl, btn.dataset.folder||'');
   if(!text){ setMsg('请先开启一个实时目录',true); return; }
@@ -830,18 +1019,22 @@ async function quickSyncThenCopy(btn, tpl, label){
   }finally{
     btn.textContent=original; btn.disabled=false;
   }
-  // 前置秒刷完成即清零红点，再把「锚点 + 原模板」写入剪贴板
+  // 前置秒刷完成即清零红点，再把「锚点 + 本轮执行焦点 + 原模板」写入剪贴板
   if(info){
     try{ await api('/api/codex/mark-sent',{id:btn.dataset.id,count:info.messages}); }
     catch(e){}
   }
-  // 真实同步数据 → 顶部两行对账锚点；原有全部规则与交付红线完整保留在下方
-  await writeClipboard(info?buildReconcileAnchor(info)+text:text);
+  const proj=((S.lastCodexStatus&&S.lastCodexStatus.projects)||[]).find(x=>x.id===btn.dataset.id) || (info&&info.project) || null;
+  const focusMode=(S.stageFocusById&&S.stageFocusById.get(btn.dataset.id))||'auto';
+  const focusLine=buildFocusDirective(proj, focusMode);
+  // 真实同步数据 → 顶部两行对账锚点 + 可选单行执行焦点；原有全部规则与交付红线完整保留在下方
+  await writeClipboard((info?buildReconcileAnchor(info):'')+focusLine+text);
   if(info){
     const raw=String(info.latest_time||info.latest||'');
     const hhmmss=(raw.match(/(\d{2}:\d{2}:\d{2})/)||[])[1]||raw||'—';
     setMsg('已同步至最新（最新消息 '+hhmmss+'，共 '
       +(info.messages||0)+' 条）并复制'+label
+      +(focusLine?' · 已附分期焦点':'')
       +(info.degraded?' · '+String(info.note||'按当前落盘数据继续'):''));
   }
   codexStatus().catch(()=>{});
@@ -858,7 +1051,7 @@ function renderCodexList(d){
     const sc=p.scope||{};
     const names=((p.scopes&&p.scopes.length)?p.scopes:(sc.items||[sc]))
       .map(e=>String(e.display_name||e.name||e.cid||'')).join(' ');
-    return [p.alias_note,p.name,p.folder,p.latest_preview,p.main_group,names]
+    return [p.alias_note,p.name,p.folder,p.latest_preview,p.main_group,names,p.current_stage,p.stage_status]
       .join(' ').toLowerCase().includes(q);
   });
   // 三种排序：新消息优先（默认）/ 接入顺序 #01→#N / 最新活跃
@@ -894,8 +1087,12 @@ function renderCodexList(d){
     });
     const scopeBarHtml=scopes.length?`<div class="scopebar">${scopes.map(s=>s.kind==='group'
       ?`<span class="scopetag grp" title="群聊：${esc(s.display_name||s.cid)}">👥 群聊：${esc(s.display_name||s.cid)}</span>`
-      :`<span class="scopetag dm" title="客服：${esc(s.display_name||s.cid)}${s.locked?'（已锁定）':''}">🎧 客服：${esc(s.display_name||s.cid)}${s.locked?' 🔒':''}</span>`
+      :`<button type="button" class="scopetag dm clickable" data-act="toggle-lock" data-id="${esc(p.id)}" data-cid="${esc(s.cid)}" title="${s.locked?'客服私聊已锁定防串单（点击可解锁自动追新）':'客服私聊 3 秒自动追新中（点击可锁定防串单）'}">🎧 客服：${esc(s.display_name||s.cid)} ${s.locked?'🔒':'🔓'}</button>`
     ).join('')}</div>`:'';
+    const sinfo=p.stage_info||{};
+    const curStage=String(p.current_stage||sinfo.current_stage||'');
+    const curStageSt=String(p.stage_status||sinfo.stage_status||'');
+    const stageBarHtml=curStage?`<div class="stagebar"><span class="stagebadge">📍 ${esc(curStage)}${curStageSt?' · '+esc(curStageSt):''}${sinfo.total_stages?`（已收货 ${Number(sinfo.done_stages)||0}/${sinfo.total_stages} 期）`:''}</span></div>`:'';
     return `
     <div class="scope ${unsent?'card-unsent':''}" style="margin-top:10px;background:#f8fafc">
       <div class="row" style="justify-content:space-between;align-items:flex-start">
@@ -908,9 +1105,10 @@ function renderCodexList(d){
             <span class="tag ok">${esc(p.status==='running'?'实时同步中':'已停止')}</span>
             ${unsent?`<span class="unsentbadge">🔴 有 ${unsent} 条新消息未发 AI</span>`:''}
           </div>
+          ${stageBarHtml}
           ${scopeBarHtml}
           ${p.latest_preview?`<div class="previewline">💬 最新：${esc(p.latest_preview)}</div>`:''}
-          ${isLocked?`<div class="locktag">${hasGroup?'🔒 客服私聊已锁定（防串新单） · 仅追群聊增量':'🔒 纯私聊已锁定（当前不自动追新；如需 3 秒自动同步，点下方「切换锁定/解锁」即可）'}</div>`:''}
+          ${isLocked?`<div class="locktag">${hasGroup?'🔒 客服私聊已锁定（防串新单） · 仅追群聊增量':'🔒 纯私聊已锁定（点上方客服标签 🔒 可恢复 3 秒自动追新）'}</div>`:''}
           ${p.sync_pending?`<div class="locktag" style="background:#fff7ed;border-color:#fdba74;color:#9a3412">⚠️ 上次同步待重试 · 下一轮 ${esc(String(d.interval||3))} 秒自动补跑</div>`:''}
           ${blurry?`<div class="locktag" style="background:#fefce8;border-color:#fde047;color:#854d0e">⚠️ 含 ${blurry} 张模糊缩略图，企微点开大图即自动升级</div>`:''}
           <div class="mono small" style="margin-top:4px">${esc(p.folder)}</div>
@@ -918,23 +1116,110 @@ function renderCodexList(d){
           <div class="small">✍️ 最新消息写入 <b>${esc(p.last_write||p.last_update||'—')}</b>（${p.stats&&p.stats.messages||0} 条消息 / ${p.stats&&p.stats.attachments||0} 个附件）</div>
           <div class="small">最后更新 ${esc(p.last_update||'—')} · 本轮新增 ${p.last_added?p.last_added.messages:0} 条 / ${p.last_added?p.last_added.attachments:0} 附件${p.stats&&p.stats.deduplicated?' · 去重 '+p.stats.deduplicated:''}${p.last_error?' · <span style="color:#b91c1c">'+esc(p.last_error)+'</span>':''}</div>
         </div>
-        <div class="row" style="flex-wrap:wrap;gap:6px">
-          <button class="btn ghost" data-act="copy" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}">一键复制目录路径</button>
+        <div class="row" style="flex-wrap:wrap;gap:6px;align-items:center">
           <button class="btn ghost" data-act="copy-start" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}">复制开工指令</button>
           <button class="btn ghost" data-act="copy-resume" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}">复制续改口令</button>
           <button class="btn ghost" data-act="open" data-id="${esc(p.id)}">打开目录</button>
           <button class="btn ghost" data-act="refresh" data-id="${esc(p.id)}">立即刷新</button>
-          <button class="btn ghost" data-act="add-scope" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">+ 追加会话</button>
-          <button class="btn ghost" data-act="transfer" data-id="${esc(p.id)}" data-target="${other}" data-name="${esc(p.name)}">${otherLabel}</button>
-          ${hasDm?`
-          <button class="btn ghost" data-act="pull-dm" data-id="${esc(p.id)}">补拉私聊新消息</button>
-          <button class="btn ghost" data-act="toggle-lock" data-id="${esc(p.id)}">切换锁定/解锁</button>`:''}
-          <button class="btn ghost" data-act="stop" data-id="${esc(p.id)}">停止并移出</button>
+          <details class="moremenu">
+            <summary class="btn ghost">··· 更多</summary>
+            <div class="morepop">
+              <button class="moreitem" data-act="copy" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}">一键复制目录路径</button>
+              <button class="moreitem" data-act="audit-delivery" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">交付安检 / 打包</button>
+              <button class="moreitem" data-act="add-scope" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">+ 追加会话</button>
+              <button class="moreitem" data-act="transfer" data-id="${esc(p.id)}" data-target="${other}" data-name="${esc(p.name)}">${otherLabel}</button>
+              <button class="moreitem danger" data-act="stop" data-id="${esc(p.id)}">停止并移出</button>
+            </div>
+          </details>
         </div>
       </div>
     </div>`;}).join('')
     : '<div class="hint" style="margin-top:10px">当前没有实时在办项目。选好会话与时间范围后点「同步到 Codex / 反重力」。</div>';
-  $$('#codexList button[data-act]').forEach(b=>b.addEventListener('click',()=>codexAction(b)));
+  $$('#codexList button[data-act]').forEach(b=>b.addEventListener('click',()=>{
+    const menu=b.closest && b.closest('details.moremenu');
+    if(menu) menu.open=false;
+    codexAction(b);
+  }));
+  $$('#codexList details.moremenu').forEach(dt=>dt.addEventListener('toggle',()=>{
+    if(dt.open) $$('#codexList details.moremenu').forEach(o=>{ if(o!==dt) o.open=false; });
+  }));
+}
+function closeDeliveryAuditModal(){
+  const modal=$('#deliveryAuditModal');
+  if(modal) modal.style.display='none';
+  S.auditProjectId=null; S.auditData=null;
+}
+function renderDeliveryAuditModal(data){
+  S.auditData=data;
+  const titleEl=$('#auditTitle'), sumEl=$('#auditSummary'), listEl=$('#auditList'),
+        subEl=$('#auditSubdir'), cleanBtn=$('#btnAuditClean'), packBtn=$('#btnAuditPack');
+  if(titleEl) titleEl.textContent='交付安检 · '+(data.project_name||'项目');
+  if(subEl){
+    const prev=subEl.value||'';
+    const subs=Array.isArray(data.subdirs)&&data.subdirs.length?data.subdirs:[''];
+    subEl.innerHTML=subs.map(s=>`<option value="${esc(s)}">${s?'子目录：交付给客户/'+esc(s):'整个 交付给客户/ 目录'}</option>`).join('');
+    if(subs.includes(prev)) subEl.value=prev;
+  }
+  if(!data.exists){
+    if(sumEl) sumEl.innerHTML='<span style="color:#64748b">当前项目还没有「交付给客户/」目录（AI 交稿后会自动创建）</span>';
+    if(listEl) listEl.innerHTML='<div class="hint">暂无待检成品文件</div>';
+    if(cleanBtn) cleanBtn.disabled=true;
+    if(packBtn) packBtn.disabled=true;
+    return;
+  }
+  const cleanedNote=(data.cleaned_files&&data.cleaned_files.length)
+    ? ` · 已无损清洗 ${data.cleaned_files.length} 个文件`:'';
+  if(sumEl){
+    sumEl.innerHTML=data.all_clean
+      ? `<b style="color:#15803d">✅ 全部绿灯（共 ${data.total_files} 个文件，0 处机器/AI 痕迹）${esc(cleanedNote)}</b>`
+      : `<b style="color:#b91c1c">⚠️ 发现 ${data.issue_files} / ${data.total_files} 个文件存在隐患${esc(cleanedNote)}</b>`;
+  }
+  if(cleanBtn) cleanBtn.disabled=!(Number(data.cleanable_count)>0);
+  if(packBtn) packBtn.disabled=!(Number(data.total_files)>0);
+  const items=Array.isArray(data.items)?data.items:[];
+  if(listEl){
+    listEl.innerHTML=items.length?items.map(it=>`
+      <div class="audit-item ${it.status==='ok'?'ok':'err'}">
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:600;word-break:break-all">${it.status==='ok'?'✅':'❌'} ${esc(it.rel)}${it.cleaned?' <span style="color:#15803d;font-weight:700">[已清洗]</span>':''}</div>
+          ${(it.issues&&it.issues.length)?`<div class="audit-issues">${it.issues.map(x=>'· '+esc(x)).join('<br>')}</div>`:''}
+        </div>
+        <span class="small" style="flex:none">${esc(String(it.size_kb||0))} KB</span>
+      </div>`).join(''):'<div class="hint">「交付给客户/」当前为空</div>';
+  }
+}
+async function openDeliveryAuditModal(id, clean=false){
+  S.auditProjectId=id;
+  const modal=$('#deliveryAuditModal');
+  if(modal) modal.style.display='flex';
+  const listEl=$('#auditList');
+  if(listEl) listEl.innerHTML='<div class="hint">'+(clean?'正在无损清洗元数据并复扫…':'正在扫描 交付给客户/ …')+'</div>';
+  try{
+    const data=await api('/api/codex/audit-delivery',{id,clean:!!clean},30000);
+    renderDeliveryAuditModal(data);
+    if(clean){
+      setMsg((data.cleaned_files&&data.cleaned_files.length)
+        ? ('已无损清洗 '+data.cleaned_files.length+' 个文件的机器元数据')
+        : '没有需要清洗的元数据');
+    }
+  }catch(e){
+    if(listEl) listEl.innerHTML='<div class="hint" style="color:#b91c1c">'+esc(e.message||String(e))+'</div>';
+    setMsg(e.message||String(e),true);
+  }
+}
+async function runDeliveryPack(){
+  if(!S.auditProjectId) return;
+  const subEl=$('#auditSubdir'), packBtn=$('#btnAuditPack');
+  const subdir=subEl?String(subEl.value||''):'';
+  if(packBtn){ packBtn.disabled=true; packBtn.textContent='打包中…'; }
+  try{
+    const r=await api('/api/codex/pack-delivery',{id:S.auditProjectId,subdir,open_explorer:true},30000);
+    setMsg('已打包干净交付包：'+r.zip_name+'（'+r.file_count+' 个成品，'+r.size_kb+' KB）');
+  }catch(e){
+    setMsg(e.message||String(e),true);
+  }finally{
+    if(packBtn){ packBtn.disabled=false; packBtn.textContent='打包交付 ZIP'; }
+  }
 }
 async function codexAction(btn){
   const act=btn.dataset.act, id=btn.dataset.id;
@@ -962,6 +1247,9 @@ async function codexAction(btn){
     if(act==='copy-resume'){
       await quickSyncThenCopy(btn, CODEX_RESUME_PROMPT, '续改口令'); return;
     }
+    if(act==='audit-delivery'){
+      await openDeliveryAuditModal(id, false); return;
+    }
     if(act==='open'){ await api('/api/codex/open',{id}); setMsg('已在资源管理器打开目录'); return; }
     if(act==='refresh'){
       const orig=btn.textContent;
@@ -987,7 +1275,8 @@ async function codexAction(btn){
       await codexStatus(); return;
     }
     if(act==='toggle-lock'){
-      const d=await api('/api/codex/toggle-lock',{id});
+      const payload=btn.dataset.cid?{id,cid:btn.dataset.cid}:{id};
+      const d=await api('/api/codex/toggle-lock',payload);
       setMsg('私聊锁定状态：'+(d.toggled||[]).map(x=>x.locked?'已锁定':'已解锁').join('、'));
       await codexStatus(); return;
     }
@@ -1026,13 +1315,18 @@ function renderAddScopeList(){
       if(cid.startsWith('R:')) otherGroups.set(cid, '#'+String(other.order_no||0).padStart(2,'0')+' '+(other.alias_note||other.name||''));
     }
   }
-  const q=String(($('#addScopeSearch')&&$('#addScopeSearch').value)||'').trim().toLowerCase();
-  const toks=q?q.split('/').map(s=>s.trim()).filter(Boolean):[];
-  const rows=(S.groups||[]).filter(g=>{
-    if(!toks.length) return true;
-    const blob=[g.name,g.remark,g.id,(g.members||[]).join(' ')].join(' ').toLowerCase();
-    return toks.some(t=>blob.includes(t));
-  }).slice().sort(byActiveDesc);
+  const corpPick=String(($('#addScopeCorp')&&$('#addScopeCorp').value)||'').trim();
+  const q=String(($('#addScopeSearch')&&$('#addScopeSearch').value)||'').trim();
+  const queries=searchQueries(q);
+  const scored=[];
+  for(const g of (S.groups||[])){
+    if(corpPick && String(g.account||'')!==corpPick) continue;
+    if(!queries.length){ scored.push({g, tier:0}); continue; }
+    const tier=matchGroupTier(g, queries);
+    if(tier>=0) scored.push({g, tier});
+  }
+  scored.sort((a,b)=>(a.tier-b.tier)||byActiveDesc(a.g,b.g));
+  const rows=scored.map(x=>x.g);
   listEl.innerHTML=rows.length?rows.slice(0,120).map(g=>{
     const cid=String(g.id||'');
     const isGrp=cid.startsWith('R:');
@@ -1041,11 +1335,12 @@ function renderAddScopeList(){
     const dis=inSelf||inOther;
     const picked=S.addScopePicked && S.addScopePicked.account===g.account && S.addScopePicked.id===cid;
     const members=(g.members||[]).join('、')||cid;
+    const corpLbl=(!corpPick && g.corp_name)?`[${g.corp_name}] `:'';
     const badge=inSelf?'<span class="tag">已在本项目</span>':(inOther?`<span class="tag">已绑 ${esc(otherGroups.get(cid))}</span>`:'');
     return `<div class="scopeopt ${picked?'picked':''} ${dis?'disabled':''}" data-acc="${esc(g.account)}" data-cid="${esc(cid)}" data-name="${esc(g.name||cid)}" data-dis="${dis?'1':''}">
       <span class="scopetag ${isGrp?'grp':'dm'}" style="flex:none">${isGrp?'👥 群聊':'🎧 客服'}</span>
       <div class="smeta">
-        <div class="sname">${esc(g.name||cid)}</div>
+        <div class="sname">${esc(corpLbl)}${esc(g.name||cid)}</div>
         <div class="ssub">${esc(members)} · ${g.messages||0} 条 · ${esc(g.last_time||'')}</div>
       </div>
       ${badge}
@@ -1074,6 +1369,9 @@ async function openAddScopeModal(projectId){
     +String(proj.order_no||0).padStart(2,'0')+' '+(proj.alias_note||proj.name);
   if($('#addScopeSearch')) $('#addScopeSearch').value='';
   if($('#addScopeRange')) $('#addScopeRange').value='7d';
+  renderCorpOptions();
+  const defAcc=((proj.accounts&&proj.accounts[0])||S.corpFilter||'');
+  if($('#addScopeCorp')) $('#addScopeCorp').value=String(defAcc);
   if($('#addScopeModal')) $('#addScopeModal').style.display='flex';
   if(!S.groups || !S.groups.length){
     if($('#addScopeList')) $('#addScopeList').innerHTML='<div class="hint">正在读取会话列表…</div>';
@@ -1187,12 +1485,14 @@ async function api(path, body, timeoutMs){
 
 function renderAccounts(st){
   const list=st.accounts||[];
+  S.accounts=list;
   $('#acct').innerHTML = list.map(a=>`
     <div class="acct">
-      <div class="acct-top"><span class="dot ${a.online?'ok':'off'}"></span><b class="mono">${esc(a.id)}</b>
+      <div class="acct-top"><span class="dot ${a.online?'ok':'off'}"></span><b>🏢 ${esc(a.corp_name||a.id)}</b>
+        ${a.self_name?`<span class="small">(${esc(a.self_name)})</span>`:''}
         <span class="tag ${a.online?'ok':'off'}">${a.online?'已解锁 · 在线':'不可用'}</span>
         <span class="tag ${a.source && a.source!=='宿主机'?'ok':''}">${esc(a.source||'宿主机')}</span></div>
-      <div class="acct-meta">${a.conversations} 个会话 · ${a.db_mb} MB · 最后写入 ${esc(a.last_write||'—')}</div>
+      <div class="acct-meta"><span class="mono">${esc(a.id)}</span> · ${a.conversations} 个会话 · ${a.db_mb} MB · 最后写入 ${esc(a.last_write||'—')}</div>
       ${a.source && a.source!=='宿主机'?`<div class="acct-meta" style="color:#1d4ed8">📦 ${esc(a.source_root||a.source)}</div>`:''}
     </div>`).join('') || '<div class="hint">未配置账号</div>';
   const online=list.filter(a=>a.online).length;
@@ -1216,10 +1516,34 @@ function searchQueries(raw){
   return String(raw||'').split(/[\/／]+/)
     .map(q=>searchTokens(q)).filter(t=>t.length>0);
 }
+function groupPrimaryBlob(g){
+  return [g.name,g.alias,g.original_name,g.remark,g.id]
+    .map(x=>String(x||'').toLowerCase()).join(' | ');
+}
 function groupSearchBlob(g){
   return [g.name,g.alias,g.original_name,g.id,g.remark,g.account,
           (g.members||[]).join(' '),(g.tags||[]).join(' ')]
     .map(x=>String(x||'').toLowerCase()).join(' | ');
+}
+function matchGroupTier(g, queries){
+  // 返回最优命中等级：0=精确命中会话名/备注；1=私聊或开头命中；2=群名包含；3=仅大群成员名单命中（沉底）；-1=未命中
+  const primary=groupPrimaryBlob(g);
+  const full=groupSearchBlob(g);
+  const nameL=String(g.name||'').trim().toLowerCase();
+  const remarkL=String(g.remark||'').trim().toLowerCase();
+  const isDm=String(g.id||'').startsWith('S:');
+  let best=99;
+  for(const toks of queries){
+    if(toks.every(t=>primary.includes(t))){
+      let tier=2;
+      if(toks.length===1 && (nameL===toks[0] || remarkL===toks[0])) tier=0;
+      else if(isDm || nameL.startsWith(toks[0]) || remarkL.startsWith(toks[0])) tier=1;
+      if(tier<best) best=tier;
+    }else if(toks.every(t=>full.includes(t))){
+      if(3<best) best=3;
+    }
+  }
+  return best===99 ? -1 : best;
 }
 function byActiveDesc(a,b){
   return (b.last_timestamp||0)-(a.last_timestamp||0) ||
@@ -1227,30 +1551,43 @@ function byActiveDesc(a,b){
 }
 function filterGroups(){
   const queries=searchQueries($('#search').value);
-  if(!queries.length) return S.groups.slice().sort(byActiveDesc);
-  const hit=new Set();
-  for(const toks of queries){
-    for(const g of S.groups){
-      const blob=groupSearchBlob(g);
-      if(toks.some(t=>blob.includes(t))) hit.add(g.account+'|'+g.id);
+  const corp=String(S.corpFilter||'');
+  const pool=corp ? S.groups.filter(g=>String(g.account||'')===corp) : S.groups;
+  if(S.lastMatchTier) S.lastMatchTier.clear();
+  if(!queries.length) return pool.slice().sort(byActiveDesc);
+  const scored=[];
+  for(const g of pool){
+    const tier=matchGroupTier(g, queries);
+    if(tier>=0){
+      scored.push({g, tier});
+      if(S.lastMatchTier) S.lastMatchTier.set(g.account+'|'+g.id, tier);
     }
   }
-  return S.groups.filter(g=>hit.has(g.account+'|'+g.id)).sort(byActiveDesc);
+  scored.sort((a,b)=>(a.tier-b.tier)||byActiveDesc(a.g,b.g));
+  return scored.map(x=>x.g);
 }
 
 function renderGroups(){
   const list = filterGroups();
-  $('#groupCount').textContent = list.length+' / '+S.groups.length+' 个会话';
+  const poolCount = S.corpFilter
+    ? S.groups.filter(g=>String(g.account||'')===String(S.corpFilter)).length
+    : S.groups.length;
+  $('#groupCount').textContent = list.length+' / '+poolCount+' 个会话';
+  const showCorp=!S.corpFilter;
   $('#groups').innerHTML = list.map(g=>{
+    const key=g.account+'|'+g.id;
     const sel = S.selected && S.selected.id===g.id && S.selected.account===g.account;
     const ex = S.exportGroups.has(groupKey(g));
     const members=(g.members||[]).join('、') || String(g.id||'');
-    return `<div class="gcard ${sel?'sel':''}${ex?' expicked':''}" data-key="${esc(g.account+'|'+g.id)}" title="${esc(members)}">
+    const tier=(S.lastMatchTier && S.lastMatchTier.has(key)) ? S.lastMatchTier.get(key) : -1;
+    return `<div class="gcard ${sel?'sel':''}${ex?' expicked':''}" data-key="${esc(key)}" title="${esc(members)}">
       <div class="gchecks">
         <input type="checkbox" class="expbox" data-key="${esc(groupKey(g))}" ${ex?'checked':''} title="选入多会话合并导出">
       </div>
       <div class="gbody">
         <div class="gline1"><span class="gname">${esc(g.name||'')}</span>
+          ${tier===3?'<span class="tag memhit">成员命中</span>':''}
+          ${showCorp && g.corp_name?`<span class="tag corpchip">${esc(g.corp_name)}</span>`:''}
           ${g.remark?`<span class="tag">${esc(g.remark)}</span>`:''}
           <span class="gcount">${g.messages||0} 条</span>
           <span class="gtime">${esc(g.last_time||'')}</span></div>
@@ -1687,9 +2024,12 @@ async function doRescan(){
   if(b.disabled) return;
   b.disabled=true;
   $('#taskLog').style.display='block'; $('#taskLog').textContent='正在扫描企业微信内存，请稍候…';
+  setMsg('正在扫描企微内存并刷新账号（约 1~2 分钟，现有列表保持可用）…');
   try{
     const t=await api('/api/rescan', {});
-    const r=await waitTask(t.task_id, 180000);
+    const r=await waitTask(t.task_id, 260000, st=>{
+      if(st && Array.isArray(st.log) && st.log.length) $('#taskLog').textContent=st.log.join('\n');
+    });
     const res=r.result||{};
     setMsg('重扫完成'+(res.added&&res.added.length?('，新增 '+res.added.length+' 个账号'):''));
     await loadAll();
@@ -1777,7 +2117,12 @@ async function saveExtraDirs(dirs){
 async function loadAll(){
   try{
     const st=await api('/api/status'); renderAccounts(st);
-    const cv=await api('/api/conversations'); S.groups=cv.conversations||[];
+    const cvUrl=S.corpFilter?('/api/conversations?account='+encodeURIComponent(S.corpFilter)):'/api/conversations';
+    const cv=await api(cvUrl);
+    S.corps=cv.corps||[];
+    S.groups=cv.conversations||[];
+    S.lastConvSig=S.groups.length+'|'+(S.groups[0]?(S.groups[0].account+':'+S.groups[0].id+':'+(S.groups[0].last_timestamp||0)+':'+(S.groups[0].messages||0)):'');
+    renderCorpOptions();
     const w=await api('/api/watch'); S.watched=w.ids||[]; $('#watchCount').textContent=S.watched.length;
     const ss=await api('/api/sync-status');
     $('#lastSync').textContent=ss.last_sync||'尚未同步';
@@ -1786,18 +2131,34 @@ async function loadAll(){
   }catch(e){ setMsg('加载失败：'+e.message, true); }
 }
 
-// 搜索即联动：300ms 防抖后自动高亮并选中第一条匹配结果，右侧立刻切换
+// 静默每 8 秒拉取一次轻量会话快照，企微刚冒出的新私聊/新群无需手动点「刷新列表」即可自动出现
+async function pollConversationsSilent(){
+  try{
+    const cvUrl=S.corpFilter?('/api/conversations?account='+encodeURIComponent(S.corpFilter)):'/api/conversations';
+    const cv=await api(cvUrl, undefined, 8000);
+    if(cv && Array.isArray(cv.conversations)) mergeConversationsState(cv, {allowEmpty:false});
+  }catch(e){}
+}
+setInterval(()=>guarded('convs', pollConversationsSilent), 8000);
+
+// 搜索即联动：300ms 防抖后自动高亮并选中第一条「会话名命中」的结果（仅成员命中的大群绝不抢选）
 function onSearchInput(){
   clearTimeout(S.searchTimer);
   S.searchTimer=setTimeout(async ()=>{
     const kw=($('#search').value||'').trim();
     const list=filterGroups();
     renderGroups();
-    if(kw && list.length) await selectGroup(list[0]);
+    if(kw && list.length){
+      const first=list[0];
+      const firstTier=(S.lastMatchTier && S.lastMatchTier.get(first.account+'|'+first.id));
+      if(firstTier===undefined || firstTier<3) await selectGroup(first);
+    }
   },300);
 }
 
 $('#search').addEventListener('input', onSearchInput);
+if($('#corpSelect')) $('#corpSelect').addEventListener('change', e=>setCorpFilter(e.target.value));
+if($('#addScopeCorp')) $('#addScopeCorp').addEventListener('change', ()=>renderAddScopeList());
 $('#btnRescan').addEventListener('click', doRescan);
 $('#btnReload').addEventListener('click', async ()=>{
   const b=$('#btnReload');
@@ -1805,7 +2166,7 @@ $('#btnReload').addEventListener('click', async ()=>{
   b.disabled=true; setMsg('正在刷新…');
   try{
     const t=await api('/api/refresh',{});
-    await waitTask(t.task_id, 120000);
+    await waitTask(t.task_id, 180000);
     await loadAll(); if(S.selected) await loadMessages();
     setMsg('列表已刷新');
   }catch(e){ setMsg(e.message,true); }
@@ -1892,10 +2253,11 @@ function guarded(key, fn){
   Promise.resolve().then(fn).catch(()=>{}).finally(()=>{ inflight[key]=false; });
 }
 // 轻量异步任务等待：HTTP 入口只拿 task_id，耗时工作全在后台线程
-async function waitTask(id, ms=30000){
+async function waitTask(id, ms=30000, onProgress=null){
   const t0=Date.now();
   while(Date.now()-t0<ms){
     const r=await api('/api/task?id='+encodeURIComponent(id));
+    if(typeof onProgress==='function'){ try{ onProgress(r); }catch(_){} }
     if(r.status==='done') return r;
     if(r.status==='error') throw new Error(r.error||'后台任务失败');
     await new Promise(ok=>setTimeout(ok,600));
@@ -1982,10 +2344,23 @@ if($('#addScopeSearch')) $('#addScopeSearch').addEventListener('input', renderAd
 if($('#addScopeModal')) $('#addScopeModal').addEventListener('click', e=>{
   if(e.target===$('#addScopeModal')) closeAddScopeModal();
 });
+if($('#btnAuditClose')) $('#btnAuditClose').addEventListener('click', closeDeliveryAuditModal);
+if($('#btnAuditRefresh')) $('#btnAuditRefresh').addEventListener('click', ()=>{
+  if(S.auditProjectId) openDeliveryAuditModal(S.auditProjectId, false);
+});
+if($('#btnAuditClean')) $('#btnAuditClean').addEventListener('click', ()=>{
+  if(S.auditProjectId) openDeliveryAuditModal(S.auditProjectId, true);
+});
+if($('#btnAuditPack')) $('#btnAuditPack').addEventListener('click', runDeliveryPack);
+if($('#deliveryAuditModal')) $('#deliveryAuditModal').addEventListener('click', e=>{
+  if(e.target===$('#deliveryAuditModal')) closeDeliveryAuditModal();
+});
 $('#btnAcctPopClose').addEventListener('click', ()=>$('#acctPop').classList.remove('open'));
 document.addEventListener('click', e=>{
   if(!e.target.closest('#acctPop') && !e.target.closest('#btnAcctPop'))
     $('#acctPop').classList.remove('open');
+  if(!e.target.closest('details.moremenu'))
+    $$('#codexList details.moremenu[open]').forEach(d=>{ d.open=false; });
 });
 
 $('#btnCustomToggle').addEventListener('click', ()=>{

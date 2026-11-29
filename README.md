@@ -1,97 +1,100 @@
-# WeCom Agent
+# WeCom AI 工作台（WeCom Agent Workbench）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Codex-blue.svg)](SKILL.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![CI](https://github.com/tzwkb/wecom-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/tzwkb/wecom-agent/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
 
-[Documentation](https://wecom-agent.readthedocs.io/en/latest/) | English | [中文](README_ZH.md)
+**100% 本地离线、零上传**的企业微信 AI 导出与实时同步工作台。  
+面向需要用 **Codex / Antigravity / Claude / ChatGPT** 等 AI 工具跟进企业微信客户群与项目交付的团队和个人：自动把本地企微聊天、合并转发、语音转文字与附件按时间顺序整理进本地活目录，做到**客户发新消息 / 传新图 / 发文档 3 秒自动同步**，AI 直接读本地目录开工与改稿。
 
-Agent Skill — WeCom local-decrypt reading plus WecomTeam CLI/Bot operations for chat search, media/file discovery, todos, and online documents/sheets.
+> 基于开源项目 [wecom-agent](https://github.com/tzwkb/wecom-agent)（MIT License）的本地解密底层深度二次开发，完整保留 MIT 许可声明。
 
-## Capabilities
+---
 
-| Track | Capability | Status |
-|---|---|---|
-| B local reading | Decrypt/export local chats, contacts, conversations, full-text search, stats, media export, local file discovery | Available |
-| A online operations | WecomTeam `wecom-cli` wrapper for documents, online sheets, smart sheets, todos, and other supported online APIs | Partially available, permission-dependent |
-| Realtime interaction | WecomTeam Bot SDK WebSocket receive/reply path | Planned |
+## 核心能力
 
-The legacy self-built app HTTP API is no longer the main path. Historical chat reading defaults to local decrypt; online write operations go through WecomTeam `wecom-cli`.
+### 1. 一屏工作台 & 多企业管理（Tab 1）
+- **企业筛选与多账号管理**：自动从本地 `user.db` 解析多账号真实企业名称，支持左侧「全部企业 / 单企业」一键过滤，顶部账号弹窗清晰列出各企业在线状态、会话数与库大小。
+- **三档相关性排序搜索**：搜索框支持空格表示「同时包含」、`/` 表示「并集」；严格按「会话名精确/前缀命中 → 会话名包含 → 仅成员命中」分层置顶排序，仅成员命中的大群自动降权沉底并标出 `成员命中` 徽章，不再误抢选无关大群。
+- **实时新会话自动现身**：基于独立侧车索引 `dec/message_idx.db` 毫秒级增量合并刚发消息的新私聊与新群，无需频繁手动刷新列表。
+- **按序打包导出（完整包 + 轻量包）**：支持单会话与多会话按真实时间合并交错导出，自动递归展开多层合并转发卡片、转码 SILK 语音为 MP3、展开 `docx/xlsx/pdf/txt` 文档正文写入 `ALL_FOR_AI.md`，并按真实文件 MD5 自动去重。
 
-## Local Reading
+### 2. 双根目录 AI 实时在办项目（Tab 2）
+- **Codex / Antigravity 双目录隔离**：同一项目支持在两个 AI 工具根目录间原子整目录迁移，草稿、附件与 `交付给客户/` 零丢失。
+- **3 秒无感增量同步 + 6 秒新附件自动补抓**：
+  - 独立 WAL 原始页补丁 + 独立侧车索引库 `message_idx.db`（`journal_mode=MEMORY`，换库自动清理 `-journal/-wal/-shm` 侧车，杜绝只读库热日志报错与库损坏）；
+  - 缓存目录指纹精准覆盖 `File / Image / Video / Voice` 近 2 个 `YYYY-MM` 月份子目录与 `Temp`：企微里一点开 Word/PDF/高清原图，后台 3~6 秒自动补抓进项目目录并把 210px 模糊缩略图自动升级为高清原图；
+  - 前台按钮绝对优先：后台心跳遇到前台操作立刻非阻塞让路，同类耗时任务（重扫密钥 / 刷新列表）自动防重入去重，重扫期间保留既有缓存原位原子刷新，侧边栏永不归零。
+- **极简项目卡片 & 实时状态看板**：
+  - 卡片顶部仅保留 4 个高频主按钮（`复制开工指令`、`复制续改口令`、`打开目录`、`立即刷新`），其余低频操作收进 `··· 更多` 菜单；
+  - 自动在项目根目录原子维护 `000_状态看板.md`、`000_最新变化.md`，在根目录维护 `000_全部单子总览.md`，并自动识别本地意图标签（疑似定稿 / 急件 / 含新图或文档等）；
+  - 支持自动解析 `000_分期进度.md` 多期进度徽章，以及 `交付给客户/` 交付隔离区。
+- **交付安检与无损元数据清洗**：
+  - 内置 `交付安检` 弹窗与一键清洗/打包 ZIP 接口，自动检查禁用文件名、非成品脚本/报告混入、3D 文件（OBJ/STL/3MF）内部 AI 机器节点名，并支持无损清洗 PNG/JPG EXIF/tEXt 与 OBJ/STL/3MF 头部机器元数据。
 
-```bash
-PY=/opt/homebrew/bin/python3
-$PY decrypt/macos/read_wecom.py
-$PY decrypt/macos/wecom_local.py stats
-$PY decrypt/macos/wecom_local.py contacts <name>
-$PY decrypt/macos/wecom_local.py search <query>
-$PY decrypt/macos/wecom_local.py conversations --limit 100 --offset 0 --json
-$PY decrypt/macos/wecom_local.py chat <conversation-id> --days 7 --limit 50 --json
-$PY decrypt/macos/wecom_local.py export <conversation-id> --out decrypt/macos/export/chat.html --with-media
-$PY decrypt/macos/wecom_local.py members <conversation-id>
-$PY decrypt/macos/monitor.py --poll 30
-$PY decrypt/macos/voice_transcribe.py
+### 3. 24 小时无黑窗后台常驻
+- 提供 [startup_daemon.vbs](startup_daemon.vbs)：使用 `pythonw.exe -E -X utf8` 隔离环境静默启动，**0 个黑框控制台窗口、不弹浏览器、不受外部 `PYTHONPATH`/`sitecustomize` 干扰**，支持开机自启。
+
+---
+
+## 快速开始
+
+### 环境要求
+- Windows 10 / 11
+- Python 3.10+
+- 已登录并运行本地企业微信桌面端（仅读取本人设备本人账号的本地数据）
+
+### 安装与启动
+
+```powershell
+# 1. 克隆仓库
+git clone https://github.com/666346/wecom-agent.git
+cd wecom-agent
+
+# 2. 创建虚拟环境并安装依赖
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+
+# 可选：如需本地解析 Word / Excel / PDF / 图片缩略图，可安装以下常用包
+.\.venv\Scripts\pip install python-docx openpyxl pypdf Pillow
+
+# 3. 首次扫描本机企微账号密钥（需企业微信处于已登录状态）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\find_all_keys.ps1
+
+# 4. 启动本地工作台（浏览器自动打开 http://127.0.0.1:8765）
+.\start_web.bat
+# 或无黑窗静默后台常驻（可放入 Windows 启动目录 shell:startup）
+wscript.exe .\startup_daemon.vbs
 ```
 
-Local queries preserve full text and line breaks. MCP conversation/message queries are paginated; duplicate conversation names require an explicit ID. Exports support TXT, Markdown, HTML, JSON and CSV. `--with-media` links native WeCom resource IDs to cached images, files, voice and emotions, with a per-message JSON manifest and a fresh asset directory. Missing, encrypted, ambiguous and unknown media stay explicit. See [local reading and exports](docs/local-reading.md).
+---
 
-Select multiple accounts explicitly with `WECOM_PROFILE` (macOS) or `WECOM_DATA_DIR` (Windows). Relocated decrypted databases and media caches use `WECOM_DECRYPTED_DIR` and `WECOM_CACHE_DIR`.
-
-## Online Documents And Sheets
-
-```bash
-npm install -g @wecom/cli
-wecom-cli auth init
-wecom-cli auth show --status
-
-$PY -m online.selfcheck
-```
-
-Implemented wrappers:
-
-- `online.docs`: create/read normal documents, overwrite Markdown content, and create/import smart pages; structured legacy smart-page payloads remain limited to CLI `0.1.x`.
-- `online.local_docs`: read locally cached/downloaded documents as a fallback when online content APIs are unavailable.
-- `online.sheets`: create online sheets, read metadata and cell ranges, add/delete subsheets, append rows, and update ranges.
-- `online.smartsheets`: create smart sheets, manage child sheets/fields/records, and read records across legacy and current CLI generations.
-
-`wecom-cli 1.1+` introduced a breaking nested command model and added online document, sheet, smart-page, and smart-sheet services. The wrappers detect the installed generation and translate current payloads. Structured legacy smart-page `pages` remain fail-closed because they cannot be mapped losslessly; use Markdown import instead. See [the migration note](docs/wecom-cli-migration.md).
-
-## MCP
-
-```bash
-bash setup.sh
-```
-
-MCP keeps local tools (`wecom_contacts`, `wecom_search`, `wecom_openfile`, etc.), adds local document fallback tools (`wecom_local_doc_read_path`, `wecom_local_doc_search`), and exposes current online reads including `wecom_doc_read`, `wecom_sheet_get_range`, and `wecom_smartsheet_records`. Online write tools require `confirmed=True`.
-
-`setup.sh` creates an isolated `.venv` from the pinned [requirements](requirements.txt). Optional local document parsers are listed in [requirements-documents.txt](requirements-documents.txt).
-
-## Development
-
-```bash
-python3 -m pip install -r requirements-dev.txt
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q server.py online decrypt tests
-ruff check online server.py tests
-pip-audit -r requirements.txt
-npm ci && npm run docs:build -- --output /tmp/wecom-agent-docs --quiet
-```
-
-## Structure
+## 项目结构
 
 ```text
-decrypt/                          Track B local decrypt/read core
-online/                           Track A WecomTeam CLI wrappers
-server.py                         MCP thin facade
-legacy/self-built-app/            legacy self-built app experiments
-docs/                             design notes, status, and development docs
-tests/                            unit tests
+wecom-agent/
+├── web_app.py              本地 HTTP 服务、异步任务池、3 秒在办监控线程
+├── web_ui.html             单文件零构建前端一屏工作台（导出 / 在办 / 日志设置）
+├── wecom_tools.py          核心业务层（WAL 增量同步、侧车索引、媒体匹配、活目录、交付安检）
+├── find_all_keys.ps1       Windows 多账号企微内存密钥扫描器（仅只读内存与库头校验）
+├── decrypt/                本地 wxSQLite3 解密、Protobuf 解析与只读查询底层
+├── startup_daemon.vbs      24 小时静默无黑窗启动脚本（pythonw -E）
+├── start_web.bat           一键启动本地 Web 工作台
+├── launch_web.vbs          静默启动并打开浏览器
+├── requirements.txt        核心 Python 依赖
+├── LICENSE                 MIT 开源协议
+└── runtime/                运行时日志/缓存目录（已 .gitignore，绝不入库）
 ```
 
-## Safety
+---
 
-- Read only the user's own device/account.
-- Decryption outputs, keys, credentials, and runtime data stay gitignored.
-- Every online write operation must confirm target, content, and impact before execution.
+## 隐私与安全声明
+
+- **100% 本地离线运行**：服务仅监听 `127.0.0.1:8765`，不向任何第三方服务器上传聊天记录、附件或密钥。
+- **只读企微原始库**：全程通过 Windows 共享只读与 WAL 快照读取，绝不修改企业微信原始数据库文件。
+- **严禁提交私密数据**：`config.json`、`**/wxwork_keys.json`、`**/key.txt`、`*.db`、`decrypt/**/export/`、`watch_groups.txt`、`runtime/*` 均已加入 `.gitignore`。
+- **合法合规使用**：本工具仅限用于个人备份与管理**本人设备、本人已登录账号**的本地聊天与工作资料，请遵守相关法律法规及所在企业信息安全规范。
+
+## License
+
+[MIT License](LICENSE) — 底层本地解密与只读查询模块源自 [tzwkb/wecom-agent](https://github.com/tzwkb/wecom-agent)。

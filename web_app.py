@@ -63,12 +63,19 @@ def log(message):
 TASK_TIMEOUT_SECONDS = 240  # 任何任务超过 4 分钟仍未收敛就自动置为 error
 
 
-def start_task(fn, **kwargs):
-    task_id = uuid.uuid4().hex[:8]
+def start_task(fn, singleton_key=None, **kwargs):
     with TASKS_LOCK:
+        if singleton_key:
+            for existing_id, existing in TASKS.items():
+                if (existing.get("singleton_key") == singleton_key
+                        and existing.get("status") == "running"):
+                    log(f"[task {existing_id}] 复用运行中的 {singleton_key} 任务（防重复排队）")
+                    return existing_id
+        task_id = uuid.uuid4().hex[:8]
         TASKS[task_id] = {"status": "running", "log": [], "result": None,
                           "error": None, "started_at": time.time(),
-                          "timeout_s": TASK_TIMEOUT_SECONDS}
+                          "timeout_s": TASK_TIMEOUT_SECONDS,
+                          "singleton_key": singleton_key}
 
     def emit(message):
         with TASKS_LOCK:
@@ -219,6 +226,35 @@ def task_refresh(emit):
     return {"count": result["count"]}
 
 
+_BG_WAL_LOCK = threading.Lock()
+_BG_WAL_LAST = {}
+
+
+def _trigger_bg_wal_sync(cfg, account_id):
+    """所选企业原库 WAL 变化时，在后台非阻塞触发一次轻量同步，让刚冒出的新私聊/新群秒现身。"""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return
+    now = time.monotonic()
+    with _BG_WAL_LOCK:
+        if now - _BG_WAL_LAST.get(aid, 0.0) < 6.0:
+            return
+        _BG_WAL_LAST[aid] = now
+    acc = next((a for a in (cfg.get("accounts") or []) if str(a.get("id")) == aid), None)
+    if acc is None:
+        return
+
+    def _run():
+        try:
+            if T.front_is_busy():
+                return
+            T.sync_live_db(acc, cfg, background=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def status_refresher():
     """后台刷新顶部状态快照；HTTP 只读内存，绝不因 tasklist/目录枚举卡住。"""
     while True:
@@ -239,7 +275,7 @@ def task_codex_refresh(emit, project_id):
 
 def task_rescan(emit):
     emit("正在扫描 WXWork.exe 进程内存（约 1–2 分钟，有时间上限），请确保企业微信已登录并运行…")
-    result = T.rescan()
+    result = T.rescan(progress=emit)
     for line in result.get("scan_lines", []):
         emit(line)
     if result.get("scan_limited"):
@@ -400,9 +436,13 @@ class Handler(BaseHTTPRequestHandler):
                                                "wecom_running": False,
                                                "total_accounts": 0})
                 if path == "/api/conversations":
-                    # 只读会话缓存快照，高频轮询 100% 无锁、毫秒返回
-                    return self._json(T.list_conversations_cached(
-                        T.load_config()))
+                    # 只读会话缓存快照，高频轮询 100% 无锁、毫秒返回；
+                    # 若指定企业原库 WAL 有新写入，静默在后台补一次非阻塞 WAL 同步以便新私聊秒现身
+                    cfg_cv = T.load_config()
+                    req_acc = query.get("account", [""])[0].strip()
+                    if req_acc and not T.front_is_busy():
+                        _trigger_bg_wal_sync(cfg_cv, req_acc)
+                    return self._json(T.list_conversations_cached(cfg_cv))
                 if path == "/api/preview":
                     cid = query.get("cid", [""])[0]
                     account = query.get("account", [""])[0]
@@ -512,39 +552,62 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/sandbox-selftest":
                     return self._json(T.sandbox_delete_selftest())
                 if path == "/api/codex/start":
-                    return self._json(T.codex_start(body))
+                    with T.front_busy():
+                        return self._json(T.codex_start(body))
                 if path == "/api/codex/refresh":
                     return self._json({"task_id": start_task(
                         task_codex_refresh, project_id=body.get("id") or "")})
                 if path == "/api/codex/quick-sync":
-                    return self._json(T.codex_quick_sync(body.get("id") or ""))
+                    with T.front_busy():
+                        return self._json(T.codex_quick_sync(body.get("id") or ""))
                 if path == "/api/codex/rename-note":
-                    return self._json(T.codex_rename_note(
-                        body.get("id") or "", body.get("alias_note") or ""))
+                    with T.front_busy():
+                        return self._json(T.codex_rename_note(
+                            body.get("id") or "", body.get("alias_note") or ""))
                 if path == "/api/codex/mark-sent":
-                    return self._json(T.codex_mark_sent(
-                        body.get("id") or "", body.get("count")))
+                    with T.front_busy():
+                        return self._json(T.codex_mark_sent(
+                            body.get("id") or "", body.get("count")))
                 if path == "/api/codex/pull-dm":
-                    return self._json(T.codex_pull_dm(body.get("id") or ""))
+                    with T.front_busy():
+                        return self._json(T.codex_pull_dm(body.get("id") or ""))
                 if path == "/api/codex/toggle-lock":
-                    return self._json(T.codex_toggle_lock(
-                        body.get("id") or "", body.get("cid"),
-                        body.get("locked")))
+                    with T.front_busy():
+                        return self._json(T.codex_toggle_lock(
+                            body.get("id") or "", body.get("cid"),
+                            body.get("locked")))
                 if path == "/api/codex/add-scope":
-                    return self._json(T.codex_add_scope(
-                        body.get("project_id") or body.get("id") or "",
-                        body.get("account") or "",
-                        body.get("cid") or "",
-                        name=body.get("name") or "",
-                        range_key=body.get("range") or "7d",
-                        start=body.get("start"),
-                        end=body.get("end"),
-                    ))
+                    with T.front_busy():
+                        return self._json(T.codex_add_scope(
+                            body.get("project_id") or body.get("id") or "",
+                            body.get("account") or "",
+                            body.get("cid") or "",
+                            name=body.get("name") or "",
+                            range_key=body.get("range") or "7d",
+                            start=body.get("start"),
+                            end=body.get("end"),
+                        ))
+                if path == "/api/codex/audit-delivery":
+                    with T.front_busy():
+                        return self._json(T.codex_audit_delivery(
+                            body.get("project_id") or body.get("id") or "",
+                            clean=bool(body.get("clean")),
+                        ))
+                if path == "/api/codex/pack-delivery":
+                    with T.front_busy():
+                        return self._json(T.codex_pack_delivery(
+                            body.get("project_id") or body.get("id") or "",
+                            subdir=str(body.get("subdir") or ""),
+                            zip_name=str(body.get("zip_name") or ""),
+                            open_explorer=bool(body.get("open_explorer", True)),
+                        ))
                 if path == "/api/codex/transfer":
-                    return self._json(T.codex_transfer(
-                        body.get("id") or "", body.get("target") or "codex"))
+                    with T.front_busy():
+                        return self._json(T.codex_transfer(
+                            body.get("id") or "", body.get("target") or "codex"))
                 if path == "/api/codex/stop":
-                    return self._json(T.codex_stop(body.get("id") or ""))
+                    with T.front_busy():
+                        return self._json(T.codex_stop(body.get("id") or ""))
                 if path == "/api/codex/open":
                     return self._json(T.codex_open(body.get("id") or ""))
                 if path == "/api/codex/open-root":
@@ -587,10 +650,10 @@ class Handler(BaseHTTPRequestHandler):
                         ids=[str(x) for x in ids], zip_mode=zip_mode,
                         lite_mode=lite_mode)})
                 if path == "/api/rescan":
-                    return self._json({"task_id": start_task(task_rescan)})
+                    return self._json({"task_id": start_task(task_rescan, singleton_key="rescan")})
                 if path == "/api/refresh":
-                    # 全部耗时任务异步化：HTTP <0.1s 返回 task_id
-                    return self._json({"task_id": start_task(task_refresh)})
+                    # 全部耗时任务异步化：HTTP <0.1s 返回 task_id（同类型任务防重入）
+                    return self._json({"task_id": start_task(task_refresh, singleton_key="refresh")})
                 if path == "/api/watch":
                     return self._json(T.watch_set(body.get("ids") or []))
                 if path == "/api/sync-control":
@@ -633,16 +696,29 @@ def codex_worker():
                 T._CODEX_LAST_TICK["at"] = time.time()
 
     threading.Thread(target=watchdog, daemon=True).start()
+    _last_skip_msg = ""
+    _last_skip_at = 0.0
     while True:
         try:
             outcome = T.codex_tick(background=True)
             if outcome.get("refreshed"):
                 log(f"[codex] 增量刷新 {len(outcome['refreshed'])} 个项目"
                     f"，精准跳过 {len(outcome.get('skipped') or [])} 个")
+                _last_skip_msg = ""
             elif outcome.get("skipped_reason"):
-                log(f"[codex] {outcome['skipped_reason']}")
+                reason = str(outcome["skipped_reason"])
+                now_m = time.monotonic()
+                if reason != _last_skip_msg or now_m - _last_skip_at >= 30.0:
+                    log(f"[codex] {reason}")
+                    _last_skip_msg = reason
+                    _last_skip_at = now_m
         except T.BusySkip as exc:
-            log(f"[codex] {exc}")
+            reason = str(exc)
+            now_m = time.monotonic()
+            if reason != _last_skip_msg or now_m - _last_skip_at >= 30.0:
+                log(f"[codex] {reason}")
+                _last_skip_msg = reason
+                _last_skip_at = now_m
         except Exception as exc:
             log(f"[codex] tick 异常：{type(exc).__name__}: {exc}")
             T._CODEX_PENDING_COOLDOWN.clear()
