@@ -216,14 +216,16 @@ def task_export(emit, cid, account, name, ids, zip_mode="timestamp", lite_mode="
     return result
 
 
-def task_refresh(emit):
+def task_refresh(emit, account=""):
     """异步刷新会话列表：HTTP 入口 <0.1s 返回 task_id，不阻塞请求线程。"""
-    emit("正在刷新会话与媒体缓存…")
+    aid = str(account or "").strip()
+    emit("正在刷新当前企业会话与媒体缓存…" if aid else "正在刷新全部企业会话与媒体缓存…")
     cfg = T.load_config()
     T.invalidate_media_caches()
-    result = T.list_conversations(cfg, force=True)
-    log(f"[ui] 会话与媒体缓存已刷新：{result['count']} 个会话")
-    return {"count": result["count"]}
+    result = T.list_conversations(cfg, force=True, account=aid)
+    scope = f"（企业 {aid}）" if aid else "（全部企业）"
+    log(f"[ui] 会话与媒体缓存已刷新{scope}：{result['count']} 个会话")
+    return {"count": result["count"], "account": aid}
 
 
 _BG_WAL_LOCK = threading.Lock()
@@ -231,7 +233,7 @@ _BG_WAL_LAST = {}
 
 
 def _trigger_bg_wal_sync(cfg, account_id):
-    """所选企业原库 WAL 变化时，在后台非阻塞触发一次轻量同步，让刚冒出的新私聊/新群秒现身。"""
+    """所选企业原库 WAL 变化时，在后台非阻塞同步 message.db 与 session.db/user.db，让新群/改名秒现身。"""
     aid = str(account_id or "").strip()
     if not aid:
         return
@@ -249,6 +251,12 @@ def _trigger_bg_wal_sync(cfg, account_id):
             if T.front_is_busy():
                 return
             T.sync_live_db(acc, cfg, background=True)
+        except Exception:
+            pass
+        try:
+            if T.front_is_busy():
+                return
+            T.sync_aux_dbs(acc, cfg, background=True)
         except Exception:
             pass
 
@@ -271,6 +279,12 @@ def task_codex_refresh(emit, project_id):
     """异步刷新单个在办项目，避免 HTTP 线程里重导大目录。"""
     emit("正在刷新该在办项目…")
     return {"project": T.codex_refresh(project_id)}
+
+
+def task_codex_tick(emit):
+    """异步全量检测在办清单，避免「刷新清单」按钮阻塞 HTTP 20 秒超时。"""
+    emit("正在检测并刷新在办清单…")
+    return T.codex_tick(background=False)
 
 
 def task_rescan(emit):
@@ -555,19 +569,19 @@ class Handler(BaseHTTPRequestHandler):
                     with T.front_busy():
                         return self._json(T.codex_start(body))
                 if path == "/api/codex/refresh":
+                    pid = str(body.get("id") or "")
                     return self._json({"task_id": start_task(
-                        task_codex_refresh, project_id=body.get("id") or "")})
+                        task_codex_refresh,
+                        singleton_key=(f"codex_refresh:{pid}" if pid else None),
+                        project_id=pid)})
                 if path == "/api/codex/quick-sync":
-                    with T.front_busy():
-                        return self._json(T.codex_quick_sync(body.get("id") or ""))
+                    return self._json(T.codex_quick_sync(body.get("id") or ""))
                 if path == "/api/codex/rename-note":
-                    with T.front_busy():
-                        return self._json(T.codex_rename_note(
-                            body.get("id") or "", body.get("alias_note") or ""))
+                    return self._json(T.codex_rename_note(
+                        body.get("id") or "", body.get("alias_note") or ""))
                 if path == "/api/codex/mark-sent":
-                    with T.front_busy():
-                        return self._json(T.codex_mark_sent(
-                            body.get("id") or "", body.get("count")))
+                    return self._json(T.codex_mark_sent(
+                        body.get("id") or "", body.get("count")))
                 if path == "/api/codex/pull-dm":
                     with T.front_busy():
                         return self._json(T.codex_pull_dm(body.get("id") or ""))
@@ -617,7 +631,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(T.codex_set_root(
                         body.get("root") or "", body.get("target") or "codex"))
                 if path == "/api/codex/tick":
-                    return self._json(T.codex_tick())
+                    return self._json({"task_id": start_task(
+                        task_codex_tick, singleton_key="codex_tick")})
                 if path == "/api/export":
                     cid, account = body.get("cid"), body.get("account")
                     ids = body.get("ids") or []
@@ -652,8 +667,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/rescan":
                     return self._json({"task_id": start_task(task_rescan, singleton_key="rescan")})
                 if path == "/api/refresh":
-                    # 全部耗时任务异步化：HTTP <0.1s 返回 task_id（同类型任务防重入）
-                    return self._json({"task_id": start_task(task_refresh, singleton_key="refresh")})
+                    # 全部耗时任务异步化：HTTP <0.1s 返回 task_id（同类型任务防重入）；支持按当前企业秒刷
+                    req_acc = str(body.get("account") or "").strip()
+                    skey = f"refresh:{req_acc}" if req_acc else "refresh"
+                    return self._json({"task_id": start_task(
+                        task_refresh, singleton_key=skey, account=req_acc)})
                 if path == "/api/watch":
                     return self._json(T.watch_set(body.get("ids") or []))
                 if path == "/api/sync-control":
@@ -690,7 +708,7 @@ def codex_worker():
         while True:
             time.sleep(15)
             gap = time.time() - T._CODEX_LAST_TICK["at"]
-            if gap > 30:
+            if gap > 60:
                 log(f"[codex][watchdog] 心跳停滞 {gap:.0f}s，清冷却并记录告警")
                 T._CODEX_PENDING_COOLDOWN.clear()
                 T._CODEX_LAST_TICK["at"] = time.time()

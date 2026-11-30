@@ -305,9 +305,28 @@ body{display:flex;flex-direction:column}
 .scopetag.dm{background:#f5f3ff;border:1px solid #ddd6fe;color:#5b21b6}
 .scopetag.dm.clickable{cursor:pointer;font-family:inherit;line-height:1.4;transition:background .15s,border-color .15s}
 .scopetag.dm.clickable:hover{background:#ede9fe;border-color:#c4b5fd}
-.stagebar{display:flex;flex-wrap:wrap;gap:6px;margin-top:5px;align-items:center}
+.stagebar{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;align-items:center}
 .stagebadge{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;
   background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-size:11px;font-weight:700}
+.stagebadge.st-active{background:#eff6ff;border-color:#93c5fd;color:#1d4ed8}
+.stagebadge.st-paused{background:#f1f5f9;border-color:#cbd5e1;color:#475569}
+.stagebadge.st-pending{background:#f8fafc;border-color:#e2e8f0;color:#64748b}
+.stagestrip{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px}
+.sp{display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;
+  font-size:11px;line-height:1.35;border:1px solid #e2e8f0;background:#f8fafc;color:#64748b;font-weight:500}
+.sp.st-done{background:#ecfdf5;border-color:#86efac;color:#15803d;font-weight:600}
+.sp.st-paused{background:#f1f5f9;border-color:#cbd5e1;color:#475569}
+.sp.st-active{background:#eff6ff;border-color:#60a5fa;color:#1d4ed8;font-weight:700;
+  box-shadow:0 0 0 1px rgba(59,130,246,.15)}
+.sp.st-pending{background:#f8fafc;border-color:#e2e8f0;color:#94a3b8}
+.sp-arr{color:#cbd5e1;font-size:10px;user-select:none}
+.sp-cnt{font-size:10.5px;color:#64748b;margin-left:2px;font-weight:600}
+.livetask{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
+  background:#eff6ff;border:1px solid #93c5fd;color:#1e40af;font-size:11px;font-weight:600;
+  max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.livetask .ldot{width:6px;height:6px;border-radius:50%;background:#2563eb;display:inline-block;
+  flex:none;animation:pulseDot 1.6s ease-in-out infinite}
+@keyframes pulseDot{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
 .moremenu{position:relative;display:inline-block}
 .moremenu>summary{list-style:none;cursor:pointer;user-select:none}
 .moremenu>summary::-webkit-details-marker{display:none}
@@ -349,7 +368,10 @@ body{display:flex;flex-direction:column}
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:640px}
 .unsentbadge{display:inline-flex;align-items:center;padding:2px 9px;
   border-radius:999px;background:#dc2626;color:#fff;font-size:11px;
-  font-weight:700;flex:none}
+  font-weight:700;flex:none;border:0;font-family:inherit;line-height:1.4}
+.unsentbadge.clickable{cursor:pointer;transition:background .15s,transform .1s}
+.unsentbadge.clickable:hover{background:#b91c1c}
+.unsentbadge.clickable:active{transform:scale(.97)}
 .card-unsent{border:1px solid #f97316 !important;box-shadow:0 0 0 2px #ffedd5}
 .codesearch{padding:5px 11px;border:1px solid var(--border);border-radius:999px;
   font-size:12px;min-width:230px;font-family:inherit;margin-left:6px}
@@ -661,10 +683,16 @@ function setCorpFilter(aid){
   const sel=$('#corpSelect');
   if(sel && sel.value!==S.corpFilter) sel.value=S.corpFilter;
   renderGroups();
+  if(S._corpSyncTimer){ clearTimeout(S._corpSyncTimer); S._corpSyncTimer=null; }
   if(S.corpFilter){
-    api('/api/conversations?account='+encodeURIComponent(S.corpFilter)).then(cv=>{
+    const targetAid=S.corpFilter;
+    api('/api/conversations?account='+encodeURIComponent(targetAid)).then(cv=>{
       if(cv && Array.isArray(cv.conversations)) mergeConversationsState(cv, {allowEmpty:false});
     }).catch(()=>{});
+    S._corpSyncTimer=setTimeout(()=>{
+      S._corpSyncTimer=null;
+      if(S.corpFilter===targetAid) pollConversationsSilent();
+    }, 1500);
   }
 }
 function renderCorpOptions(){
@@ -894,8 +922,9 @@ const CODEX_START_PROMPT = `【开工指令模板开始】
 1. 感受词转硬参数（一次改到位，防挤牙膏返工）：动工或改稿前，先把客户所有模糊感受词、语音吐槽、红圈标注与反例图逐条翻译为可执行的「硬几何比例 / 结构尺寸 / 材质物理属性 / 灯光氛围改动表」；按参考图与行业商业标准一次改到位，同步补齐关联细节（改比例必校整体协调，改质感必升贴图/粗糙度/凹凸/AO/光影层次），严禁试探性微调。
 2. 防反复横跳 + 真歧义先问再画：在项目根目录自动维护极简 000_改稿决策账.md（只记「已拍板锁死项 / 明确否决雷区 / 当前待确认项」，严禁放入 交付给客户/），每次改稿前先核对锁死项，绝不把客户已满意的部分改回去；若客户突然只发参考图且目标区域/方向存在明显二义性（如看不出改当前区还是开新区），优先先给高情商确认短消息，等客户回几个字再动工，避免白画废稿。
 3. 出图后视觉自检闭环（绝不让客户当质检员）：每次渲染出初稿/改稿预览图后，必须亲自读取刚生成的成品图，与客户最新参考图、红圈图和历史否决反例逐一并排复看；只要发现仍有比例偏差、红圈漏改、质感发假、融蜡粘连、乱码招牌或 AI 拼版味，必须立即在内部自修重出图，直到自检全过才能交给我。
-4. 分期任务清单 + 单期锁定 + 全生命周期状态机（在项目根目录维护 000_分期进度.md，严禁放入 交付给客户/）：
-   - 开工自动拆期：通读资料后判断「单期单件」或「多期/多区域单」，在根目录创建/更新 000_分期进度.md，用标准表格列出：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |（状态取值：待启动 / 初稿制作中 / 初稿待确认 / 初稿返修中 / 终稿待交付 / 已收货 / 终稿返修中）。
+4. 分期任务清单 + 单期锁定 + 实时进度汇报（在项目根目录维护 000_分期进度.md，严禁放入 交付给客户/）：
+   - 开工自动拆期与实时动作：通读资料后判断「单期单件」或「多期/多区域单」，在根目录创建/更新 000_分期进度.md，顶部维护 1 行「> 当前执行：<期号与当前动作，交稿后改为待客户过图>」（供工作台实时显示进度），下方用标准表格列出：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |（状态取值：待启动 / 初稿制作中 / 初稿待确认 / 初稿返修中 / 已暂过冻结 / 终稿待交付 / 已收货 / 终稿返修中）。
+   - 回答第 2 行固定报进度：每次汇报或交稿时，在绑定群对账行下方紧接第 2 行固定输出：「📊 进度：[⏸ 第1期 暂过] → [▶ 第2期 名称·状态] → [○ 第3期]｜下一步：<1句话>」，让我扫一眼就知道做到哪一期、下一步干什么。
    - 单期严格隔离：客户指定哪一期就只做/只改那一期，已收货/已定稿/未启动的其他期一律冻结不动；当前期未定稿时专注把本期改到客户满意；当前期已确认/已收货且客户未指定下一期时，按主视觉/主结构/高优先级自动挑选最适合的下一期启动初稿，并在汇报与话术里明说。
    - 严格交付生命周期（绝不越级、分目录保存）：① 需求对齐与拆期 → ② 本期初稿（放进 交付给客户/第X期_名称_初稿/，先出干净高清预览图，不盲做重型拆件/终稿） → ③ 初稿精准返修（直到客户明确满意） → ④ 制作本期终稿（放进 交付给客户/第X期_名称_终稿/，输出可直接落地的完整商业源文件） → ⑤ 客户确认收货 → ⑥ 若终稿完成后客户又提修改：仅针对指定点做精准局部返修（出返修版，不推翻整期、不破坏已定部分） → ⑦ 自动推进下一期或客户指定期。
 真实设计师交付红线（逐条遵守）：
@@ -931,8 +960,9 @@ const CODEX_RESUME_PROMPT = `【续改口令模板开始】
 1. 感受词转硬参数（一次改到位，防挤牙膏返工）：动工或改稿前，先把客户所有模糊感受词、语音吐槽、红圈标注与反例图逐条翻译为可执行的「硬几何比例 / 结构尺寸 / 材质物理属性 / 灯光氛围改动表」；按参考图与行业商业标准一次改到位，同步补齐关联细节（改比例必校整体协调，改质感必升贴图/粗糙度/凹凸/AO/光影层次），严禁试探性微调。
 2. 防反复横跳 + 真歧义先问再画：同步维护根目录 000_改稿决策账.md（只记「已拍板锁死项 / 明确否决雷区 / 当前待确认项」，严禁放入 交付给客户/），每次改稿前先核对锁死项，绝不把客户已满意的部分改回去；若客户突然只发参考图且目标区域/方向存在明显二义性，优先先给高情商确认短消息，等客户回几个字再动工，避免白画废稿。
 3. 出图后视觉自检闭环（绝不让客户当质检员）：每次渲染出初稿/改稿预览图后，必须亲自读取刚生成的成品图，与客户最新参考图、红圈图和历史否决反例逐一并排复看；只要发现仍有比例偏差、红圈漏改、质感发假、融蜡粘连、乱码招牌或 AI 拼版味，必须立即在内部自修重出图，直到自检全过才能交给我。
-4. 分期任务清单 + 单期锁定 + 全生命周期状态机（在项目根目录维护 000_分期进度.md，严禁放入 交付给客户/）：
-   - 同步维护 000_分期进度.md 标准表格：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |（状态取值：待启动 / 初稿制作中 / 初稿待确认 / 初稿返修中 / 终稿待交付 / 已收货 / 终稿返修中）。
+4. 分期任务清单 + 单期锁定 + 实时进度汇报（在项目根目录维护 000_分期进度.md，严禁放入 交付给客户/）：
+   - 同步维护 000_分期进度.md 顶部「> 当前执行：<期号与当前动作，交稿后改为待客户过图>」与标准表格：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |（状态取值：待启动 / 初稿制作中 / 初稿待确认 / 初稿返修中 / 已暂过冻结 / 终稿待交付 / 已收货 / 终稿返修中）。
+   - 回答第 2 行固定报进度：每次汇报或交稿时，在绑定群对账行下方紧接第 2 行固定输出：「📊 进度：[⏸ 第1期 暂过] → [▶ 第2期 名称·状态] → [○ 第3期]｜下一步：<1句话>」，让我扫一眼就知道做到哪一期、下一步干什么。
    - 单期严格隔离：客户指定哪一期就只做/只改那一期，已收货/已定稿/未启动的其他期一律冻结不动；当前期未定稿时专注把本期改到客户满意；当前期已确认/已收货且客户未指定下一期时，按主视觉/主结构/高优先级自动挑选最适合的下一期启动初稿，并在汇报与话术里明说。
    - 严格交付生命周期（绝不越级、分目录保存）：① 需求对齐与拆期 → ② 本期初稿（交付给客户/第X期_名称_初稿/，先出干净高清预览图，不盲做重型拆件/终稿） → ③ 初稿精准返修（直到客户明确满意） → ④ 制作本期终稿（交付给客户/第X期_名称_终稿/，输出可直接落地的完整商业源文件） → ⑤ 客户确认收货 → ⑥ 若终稿完成后客户又提修改：仅针对指定点做精准局部返修（出返修版，不推翻整期、不破坏已定部分） → ⑦ 自动推进下一期或客户指定期。
 真实设计师交付红线（逐条遵守）：
@@ -1012,19 +1042,22 @@ async function quickSyncThenCopy(btn, tpl, label){
   btn.textContent='同步中...'; btn.disabled=true;
   let info=null;
   try{
-    // 18 秒超时兜底：仅针对当前这 1 个项目；无变化毫秒快返，繁忙时后端温和降级
-    info=await api('/api/codex/quick-sync',{id:btn.dataset.id},18000);
+    // 6 秒硬预算：单项目非阻塞微锁 + 跳过 8s 补扫，无变化 50ms 快返，繁忙时后端直接温和降级
+    info=await api('/api/codex/quick-sync',{id:btn.dataset.id},6000);
   }catch(e){
     setMsg('后台同步稍忙，已按当前最新落盘数据继续');
   }finally{
     btn.textContent=original; btn.disabled=false;
   }
-  // 前置秒刷完成即清零红点，再把「锚点 + 本轮执行焦点 + 原模板」写入剪贴板
-  if(info){
-    try{ await api('/api/codex/mark-sent',{id:btn.dataset.id,count:info.messages}); }
+  const proj=((S.lastCodexStatus&&S.lastCodexStatus.projects)||[]).find(x=>x.id===btn.dataset.id) || (info&&info.project) || null;
+  // 前置秒刷完成（或温和降级兜底）即清零红点，再把「锚点 + 本轮执行焦点 + 原模板」写入剪贴板
+  const sentCount=(info && info.messages!=null)
+    ? info.messages
+    : (proj && proj.stats && proj.stats.messages!=null ? proj.stats.messages : null);
+  if(sentCount!=null){
+    try{ await api('/api/codex/mark-sent',{id:btn.dataset.id,count:sentCount},5000); }
     catch(e){}
   }
-  const proj=((S.lastCodexStatus&&S.lastCodexStatus.projects)||[]).find(x=>x.id===btn.dataset.id) || (info&&info.project) || null;
   const focusMode=(S.stageFocusById&&S.stageFocusById.get(btn.dataset.id))||'auto';
   const focusLine=buildFocusDirective(proj, focusMode);
   // 真实同步数据 → 顶部两行对账锚点 + 可选单行执行焦点；原有全部规则与交付红线完整保留在下方
@@ -1090,9 +1123,35 @@ function renderCodexList(d){
       :`<button type="button" class="scopetag dm clickable" data-act="toggle-lock" data-id="${esc(p.id)}" data-cid="${esc(s.cid)}" title="${s.locked?'客服私聊已锁定防串单（点击可解锁自动追新）':'客服私聊 3 秒自动追新中（点击可锁定防串单）'}">🎧 客服：${esc(s.display_name||s.cid)} ${s.locked?'🔒':'🔓'}</button>`
     ).join('')}</div>`:'';
     const sinfo=p.stage_info||{};
+    const stList=Array.isArray(p.stages)&&p.stages.length?p.stages:(Array.isArray(sinfo.stages)?sinfo.stages:[]);
     const curStage=String(p.current_stage||sinfo.current_stage||'');
     const curStageSt=String(p.stage_status||sinfo.stage_status||'');
-    const stageBarHtml=curStage?`<div class="stagebar"><span class="stagebadge">📍 ${esc(curStage)}${curStageSt?' · '+esc(curStageSt):''}${sinfo.total_stages?`（已收货 ${Number(sinfo.done_stages)||0}/${sinfo.total_stages} 期）`:''}</span></div>`:'';
+    const curState=String(sinfo.stage_state||(stList.find(s=>s.is_active)?'active':(stList.length&&stList.every(s=>s.is_done)?'done':'pending')));
+    const liveTaskHtml=(sinfo.active_task_live&&sinfo.active_task)
+      ? `<span class="livetask" title="读取自 000_分期进度.md（${esc(sinfo.active_task_at||'')}）"><i class="ldot"></i>正在做：${esc(sinfo.active_task)}</span>`
+      : '';
+    let stageBarHtml='';
+    if(stList.length>=2){
+      const iconOf=st=>st==='done'?'✅':(st==='paused'?'⏸':(st==='active'?'🔵':'○'));
+      const shortName=nm=>{ const t=String(nm||'').trim(); return t.length>7?t.slice(0,7)+'…':t; };
+      const shortSt=st=>{
+        const t=String(st||'').replace(/[（(].*?[)）]/g,'').trim();
+        return t.length>6?t.slice(0,6):t;
+      };
+      const pills=stList.map((s,idx)=>{
+        const stKey=s.state||(s.is_done?'done':(s.is_paused?'paused':(s.is_active?'active':'pending')));
+        const tip=`${s.code||''} ${s.name||''}｜状态：${s.status||''}${s.goal?'｜目标：'+s.goal:''}${s.subdir?'｜目录：'+s.subdir:''}`;
+        const cue=stKey==='active'?('·'+shortSt(s.status||'进行中')):(stKey==='paused'?'·暂过':'');
+        const label=`${iconOf(stKey)} ${s.code||''}${s.name?'·'+shortName(s.name):''}${cue}`;
+        return (idx>0?'<span class="sp-arr">→</span>':'')
+          +`<span class="sp st-${esc(stKey)}" title="${esc(tip)}">${esc(label)}</span>`;
+      }).join('');
+      stageBarHtml=`<div class="stagebar"><div class="stagestrip">${pills}<span class="sp-cnt">收货 ${Number(sinfo.done_stages)||0}/${stList.length}</span></div>${liveTaskHtml}</div>`;
+    }else if(curStage){
+      stageBarHtml=`<div class="stagebar"><span class="stagebadge st-${esc(curState)}">📍 ${esc(curStage)}${curStageSt?' · '+esc(curStageSt):''}${sinfo.total_stages?`（已收货 ${Number(sinfo.done_stages)||0}/${sinfo.total_stages} 期）`:''}</span>${liveTaskHtml}</div>`;
+    }else if(liveTaskHtml){
+      stageBarHtml=`<div class="stagebar">${liveTaskHtml}</div>`;
+    }
     return `
     <div class="scope ${unsent?'card-unsent':''}" style="margin-top:10px;background:#f8fafc">
       <div class="row" style="justify-content:space-between;align-items:flex-start">
@@ -1103,7 +1162,7 @@ function renderCodexList(d){
             <span class="note-title">${esc(p.alias_note||p.name)}${p.alias_note?`<span class="orig"> (${esc(p.name)})</span>`:''}</span>
             <button class="editnote" data-act="rename-note" data-id="${esc(p.id)}" data-note="${esc(p.alias_note||'')}" title="改人话备注名（不改物理路径）">✏️ 改备注</button>
             <span class="tag ok">${esc(p.status==='running'?'实时同步中':'已停止')}</span>
-            ${unsent?`<span class="unsentbadge">🔴 有 ${unsent} 条新消息未发 AI</span>`:''}
+            ${unsent?`<button type="button" class="unsentbadge clickable" data-act="mark-sent" data-id="${esc(p.id)}" data-count="${Number(p.stats&&p.stats.messages)||0}" title="点此标记已同步给 AI，一键清零红点">🔴 有 ${unsent} 条新消息未发 AI</button>`:''}
           </div>
           ${stageBarHtml}
           ${scopeBarHtml}
@@ -1239,6 +1298,12 @@ async function codexAction(btn){
       if(note===null) return;
       const r=await api('/api/codex/rename-note',{id,alias_note:note.trim()});
       setMsg(r.folder_unchanged?'备注已保存（物理路径未改动）':'备注已保存');
+      await codexStatus(); return;
+    }
+    if(act==='mark-sent'){
+      const cnt=btn.dataset.count!==undefined?Number(btn.dataset.count):undefined;
+      await api('/api/codex/mark-sent', cnt!=null&&!Number.isNaN(cnt)?{id,count:cnt}:{id}, 5000);
+      setMsg('已标记为已同步给 AI（红点已清零）');
       await codexStatus(); return;
     }
     if(act==='copy-start'){
@@ -2163,12 +2228,12 @@ $('#btnRescan').addEventListener('click', doRescan);
 $('#btnReload').addEventListener('click', async ()=>{
   const b=$('#btnReload');
   if(b.disabled) return;
-  b.disabled=true; setMsg('正在刷新…');
+  b.disabled=true; setMsg(S.corpFilter?'正在刷新当前企业…':'正在刷新全部企业…');
   try{
-    const t=await api('/api/refresh',{});
+    const t=await api('/api/refresh',{account: S.corpFilter || ''});
     await waitTask(t.task_id, 180000);
     await loadAll(); if(S.selected) await loadMessages();
-    setMsg('列表已刷新');
+    setMsg(S.corpFilter?'当前企业列表已刷新':'列表已刷新');
   }catch(e){ setMsg(e.message,true); }
   finally{ b.disabled=false; }
 });
@@ -2186,7 +2251,8 @@ $('#btnCodexReload').addEventListener('click', async ()=>{
   if(b.disabled) return;
   b.disabled=true; setMsg('正在检测并刷新在办清单…');
   try{
-    await api('/api/codex/tick', {}, 30000).catch(()=>{});
+    const r=await api('/api/codex/tick', {}, 15000);
+    if(r && r.task_id) await waitTask(r.task_id, 90000);
     await codexStatus();
     setMsg('在办清单已刷新');
   }catch(e){ setMsg(e.message,true); }

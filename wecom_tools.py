@@ -210,16 +210,45 @@ def front_is_busy():
 
 @contextlib.contextmanager
 def codex_lock(timeout=CODEX_LOCK_TIMEOUT, background=False):
-    """AI 在办锁：前台有限超时，后台非阻塞立即跳过，杜绝互相卡死。"""
+    """毫秒级配置写锁（只包 config.json 读写，绝不包 build_live_folder 耗时重导）。"""
     wait = 0 if background else timeout
     if not _CODEX_LOCK.acquire(timeout=wait):
         if background:
-            raise BusySkip("AI 在办锁正忙（前台优先），后台本轮跳过")
-        raise RuntimeError(f"AI 在办同步正忙（等待 {timeout:.0f}s 超时），请稍后重试")
+            raise BusySkip("AI 在办配置锁正忙（前台优先），后台本轮跳过")
+        raise RuntimeError(f"AI 在办配置写入正忙（等待 {timeout:.0f}s 超时），请稍后重试")
     try:
         yield
     finally:
         _CODEX_LOCK.release()
+
+
+_PROJECT_LOCKS_GUARD = threading.Lock()
+_PROJECT_LOCKS = {}
+
+
+def _project_lock_for(project_id):
+    pid = str(project_id or "")
+    with _PROJECT_LOCKS_GUARD:
+        lk = _PROJECT_LOCKS.get(pid)
+        if lk is None:
+            lk = threading.Lock()
+            _PROJECT_LOCKS[pid] = lk
+        return lk
+
+
+@contextlib.contextmanager
+def project_lock(project_id, timeout=CODEX_LOCK_TIMEOUT, background=False):
+    """单项目微锁：只锁当前这 1 个项目的同步与重建，绝不阻塞其它在办项目。"""
+    lk = _project_lock_for(project_id)
+    wait = 0 if background else timeout
+    if not lk.acquire(timeout=wait):
+        if background:
+            raise BusySkip(f"项目 {project_id} 正忙，后台本轮跳过")
+        raise RuntimeError(f"该项目正在同步中（等待 {timeout:.0f}s 超时），请稍后重试")
+    try:
+        yield
+    finally:
+        lk.release()
 
 
 @contextlib.contextmanager
@@ -609,8 +638,14 @@ def enrich_conversations(acc, cfg, conversations):
         if room_type == 2:
             tags.append("外部群")
         raw_name = str(conv.get("name") or "").strip()
-        # 原始群名以 session.db 为准（缓存可能已被 enrich 过多次，不能拿显示名当别名）
+        # 原始群名以最新 session.db 为准：若群刚从空名/成员名改成了正式群名，立即覆盖显示名
         session_name = str(meta[0] if meta else "").strip()
+        session_noisy = (not session_name or bool(re.fullmatch(r"[0-9A-Za-z]{8,}", session_name))
+                         or cid in session_name)
+        if session_name and not session_noisy:
+            conv["name"] = session_name
+            conv["name_source"] = "session"
+            raw_name = session_name
         original = (session_name or str(conv.get("alias") or raw_name)).strip()
         conv["alias"] = original
         if (original and original not in tags and len(original) <= 60
@@ -649,20 +684,37 @@ def refresh(acc, cfg, force=False):
             pass
     key = ensure_key(acc, cfg)
     if force:
-        # 点「刷新会话列表」先把最新 WAL 增量合并进解密库，否则解密库可能停在
-        # 旧快照，企微里刚建好的群 / 刚发的消息会查不到。
+        # 点「刷新会话列表」先同步最新 message.db WAL 与 session.db/user.db（新建群/群改名/新联系人）
         try:
             changed, _method = sync_live_db(acc, cfg)
         except Exception:
             changed, _method = True, "error"
-        # 仅当源库签名确实未变且解密库健康（_method == "unchanged"）时才复用缓存；
-        # 绝不能在 "pending" 节流返回时误复用旧缓存，导致整库重解被静默跳过。
+        try:
+            aux_changed, _ = sync_aux_dbs(acc, cfg, background=False)
+        except Exception:
+            aux_changed = False
+        # 仅当源 message.db 未变且解密库健康（_method == "unchanged"）时复用已有列表并就地合并最新
+        # session.db / user.db 与 message_idx.db（秒级出新群与新群名，绝不因漏看 session.db-wal 而漏群）
         if not changed and _method == "unchanged" and target.exists():
             try:
                 cached = json.loads(target.read_text(encoding="utf-8"))
-                cached["conversations"] = enrich_conversations(
-                    acc, cfg, cached.get("conversations", []))
+                cinfo = _resolve_account_corp_info(acc)
+                merged = _merge_live_convs(acc, cached.get("conversations", []), cinfo["corp_name"])
+                cached["conversations"] = enrich_conversations(acc, cfg, merged)
+                cached["updated"] = time.time()
                 # 原子写回，保证并发 /api/conversations 绝不会读到半截或空缓存
+                _atomic_write_text(target, json.dumps(cached, ensure_ascii=False))
+                return cached
+            except (ValueError, OSError):
+                pass
+        # 若只是 WAL 增量补了消息且 session/user 也已同步成功，同样无需起慢速 CLI 子进程
+        if changed and _method == "wal" and target.exists():
+            try:
+                cached = json.loads(target.read_text(encoding="utf-8"))
+                cinfo = _resolve_account_corp_info(acc)
+                merged = _merge_live_convs(acc, cached.get("conversations", []), cinfo["corp_name"])
+                cached["conversations"] = enrich_conversations(acc, cfg, merged)
+                cached["updated"] = time.time()
                 _atomic_write_text(target, json.dumps(cached, ensure_ascii=False))
                 return cached
             except (ValueError, OSError):
@@ -3602,20 +3654,92 @@ def account_status(cfg):
             "total_accounts": len(all_ids)}
 
 
-def list_conversations(cfg, force=False):
+_LIVE_CONVS_MERGE_LOCK = threading.Lock()
+_LIVE_CONVS_MERGE_CACHE = {}
+
+
+def _account_convs_sig(acc, corp_name):
+    aid = str(acc.get("id") or "")
+    target = CACHE / f"conv_{aid}.json"
+    dd = Path(acc.get("decrypted_dir") or "")
+    return (
+        _stat_sig(_msg_idx_path(acc)),
+        _stat_sig(target),
+        _stat_sig(dd / "session.db"),
+        _stat_sig(dd / "user.db"),
+        str(corp_name or ""),
+    )
+
+
+def _list_account_convs_cached(acc, cinfo):
+    """按 (message_idx.db, conv_<aid>.json, session.db, user.db, corp_name) 文件水印缓存单账号会话列表。
+
+    文件未变时 <0.05ms 直接命中内存（/api/conversations 从 ~1.1s 降至 <20ms）；
+    任一文件更新（新消息/新群/改群名/新联系人）立刻自动失效重算。
+    """
+    aid = str(acc.get("id") or "")
+    target = CACHE / f"conv_{aid}.json"
+    sig = _account_convs_sig(acc, cinfo["corp_name"])
+    with _LIVE_CONVS_MERGE_LOCK:
+        hit = _LIVE_CONVS_MERGE_CACHE.get(aid)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    cached_convs = []
+    try:
+        cached_convs = json.loads(target.read_text(encoding="utf-8")).get("conversations") or []
+    except (OSError, ValueError):
+        cached_convs = []
+    merged = _merge_live_convs(acc, cached_convs, cinfo["corp_name"])
+    with _LIVE_CONVS_MERGE_LOCK:
+        _LIVE_CONVS_MERGE_CACHE[aid] = (sig, merged)
+    return merged
+
+
+def list_conversations(cfg, force=False, account=""):
+    target_aid = str(account or "").strip()
     rows = []
     corps = []
-    for acc, data in all_accounts(cfg, force=force):
-        cinfo = _resolve_account_corp_info(acc)
-        merged = _merge_live_convs(acc, data.get("conversations") or [], cinfo["corp_name"])
-        rows.extend(merged)
-        corps.append({
-            "id": str(acc["id"]),
-            "corp_name": cinfo["corp_name"],
-            "self_name": cinfo["self_name"],
-            "count": len(merged),
-            "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
-        })
+    if target_aid:
+        # 指定单个企业刷新（切换企业后点「刷新列表」）：仅刷新当前企业（<1s），其余企业走水印缓存
+        for acc in cfg.get("accounts") or []:
+            aid = str(acc.get("id") or "")
+            if aid == target_aid:
+                try:
+                    data = refresh(acc, cfg, force=force)
+                except Exception as exc:
+                    print(f"跳过账号 {aid}: {exc}", file=sys.stderr)
+                    data = {"account": aid, "conversations": []}
+                cinfo = _resolve_account_corp_info(acc)
+                merged = _merge_live_convs(acc, data.get("conversations") or [], cinfo["corp_name"])
+                with _LIVE_CONVS_MERGE_LOCK:
+                    _LIVE_CONVS_MERGE_CACHE[aid] = (_account_convs_sig(acc, cinfo["corp_name"]), merged)
+            else:
+                cinfo = _resolve_account_corp_info(acc)
+                merged = _list_account_convs_cached(acc, cinfo)
+            rows.extend(merged)
+            if merged or Path(acc.get("data_dir") or "").is_dir():
+                corps.append({
+                    "id": aid,
+                    "corp_name": cinfo["corp_name"],
+                    "self_name": cinfo["self_name"],
+                    "count": len(merged),
+                    "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
+                })
+    else:
+        for acc, data in all_accounts(cfg, force=force):
+            aid = str(acc.get("id") or "")
+            cinfo = _resolve_account_corp_info(acc)
+            merged = _merge_live_convs(acc, data.get("conversations") or [], cinfo["corp_name"])
+            with _LIVE_CONVS_MERGE_LOCK:
+                _LIVE_CONVS_MERGE_CACHE[aid] = (_account_convs_sig(acc, cinfo["corp_name"]), merged)
+            rows.extend(merged)
+            corps.append({
+                "id": aid,
+                "corp_name": cinfo["corp_name"],
+                "self_name": cinfo["self_name"],
+                "count": len(merged),
+                "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
+            })
     rows.sort(key=lambda r: (-(r.get("last_timestamp") or 0), str(r.get("name", ""))))
     corps.sort(key=lambda c: (-c["last_timestamp"], -c["count"], c["corp_name"]))
     return {"count": len(rows), "conversations": rows, "corps": corps}
@@ -3627,13 +3751,7 @@ def list_conversations_cached(cfg):
     corps = []
     for acc in cfg.get("accounts") or []:
         cinfo = _resolve_account_corp_info(acc)
-        target = CACHE / f"conv_{acc['id']}.json"
-        cached_convs = []
-        try:
-            cached_convs = json.loads(target.read_text(encoding="utf-8")).get("conversations") or []
-        except (OSError, ValueError):
-            cached_convs = []
-        merged = _merge_live_convs(acc, cached_convs, cinfo["corp_name"])
+        merged = _list_account_convs_cached(acc, cinfo)
         rows.extend(merged)
         if merged or Path(acc.get("data_dir") or "").is_dir():
             corps.append({
@@ -4044,11 +4162,15 @@ def _cache_dir_fingerprint(acc, cfg=None):
 
 
 def invalidate_media_caches():
-    """「刷新列表」时只清 Cache 文件索引；消息快照留作旧数据秒回 + 后台重建。"""
+    """「刷新列表」时清 Cache 文件索引与补扫目录缓存；消息快照留作旧数据秒回 + 后台重建。"""
     # 不再 _MSG_INDEX.clear()：清空会逼下一条 /api/messages 在 HTTP 线程里
     # 全量重解析（压测 4~8 秒超时）。Cache 指纹变化会自行触发后台重建。
     with _CACHE_INDEX_LOCK:
         _CACHE_INDEX_CACHE.clear()
+    with _EXTRA_SCAN_CACHE_LOCK:
+        _EXTRA_SCAN_CACHE["at"] = 0.0
+        _EXTRA_SCAN_CACHE["dirs_key"] = None
+        _EXTRA_SCAN_CACHE["all_names"] = None
 
 
 def _norm_filename(name):
@@ -4239,22 +4361,50 @@ def _collect_wanted_attachment_names(picked):
     return wanted
 
 
-def build_extra_scan_index(cfg, wanted_names, max_depth=EXTRA_SCAN_MAX_DEPTH):
-    """浅层补扫常用目录；只记录与 wanted_names 精确同名的文件。"""
+_EXTRA_SCAN_CACHE_LOCK = threading.Lock()
+_EXTRA_SCAN_CACHE = {"at": 0.0, "dirs_key": None, "all_names": None, "dirs": [], "scanned": 0, "truncated": False}
+EXTRA_SCAN_CACHE_TTL = 120.0
+
+
+def build_extra_scan_index(cfg, wanted_names, max_depth=EXTRA_SCAN_MAX_DEPTH, cached_only=False):
+    """浅层补扫常用目录（带 120s 内存快照复用）；只返回与 wanted_names 精确同名的文件。"""
     info = {"dirs": [], "wanted": len(wanted_names or ()), "scanned_files": 0,
             "elapsed_ms": 0, "truncated": False, "name": {}}
     if not wanted_names:
         return info
     started = time.monotonic()
+    raw_dirs = tuple(get_extra_scan_dirs(cfg))
+    dirs_key = (raw_dirs, int(max_depth))
+    with _EXTRA_SCAN_CACHE_LOCK:
+        if (_EXTRA_SCAN_CACHE["all_names"] is not None
+                and _EXTRA_SCAN_CACHE["dirs_key"] == dirs_key
+                and (started - _EXTRA_SCAN_CACHE["at"]) < EXTRA_SCAN_CACHE_TTL):
+            snap = _EXTRA_SCAN_CACHE["all_names"]
+            info["dirs"] = list(_EXTRA_SCAN_CACHE["dirs"])
+            info["scanned_files"] = int(_EXTRA_SCAN_CACHE["scanned"])
+            info["truncated"] = bool(_EXTRA_SCAN_CACHE["truncated"])
+            for k in wanted_names:
+                vals = snap.get(k)
+                if vals:
+                    info["name"][k] = list(vals)
+            info["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+            return info
+    if cached_only:
+        return info
+
     deadline = started + EXTRA_SCAN_MAX_SECONDS
     try:
         export_root = Path(cfg["export_root"]).resolve()
     except (KeyError, OSError, ValueError):
         export_root = None
 
-    for raw_dir in get_extra_scan_dirs(cfg):
+    all_names = {}
+    scanned = 0
+    truncated = False
+    scanned_dirs = []
+    for raw_dir in raw_dirs:
         if time.monotonic() >= deadline:
-            info["truncated"] = True
+            truncated = True
             break
         try:
             root = Path(raw_dir).expanduser().resolve()
@@ -4265,11 +4415,11 @@ def build_extra_scan_index(cfg, wanted_names, max_depth=EXTRA_SCAN_MAX_DEPTH):
         # 跳过「企业微信导出」目录自身及其子目录，防止套娃把旧导出包当源文件
         if export_root and (root == export_root or export_root in root.parents):
             continue
-        info["dirs"].append(str(root))
+        scanned_dirs.append(str(root))
         for cur, dirnames, filenames in os.walk(root):
             if (time.monotonic() >= deadline
-                    or info["scanned_files"] >= EXTRA_SCAN_MAX_FILES):
-                info["truncated"] = True
+                    or scanned >= EXTRA_SCAN_MAX_FILES):
+                truncated = True
                 break
             cur_path = Path(cur)
             try:
@@ -4287,18 +4437,30 @@ def build_extra_scan_index(cfg, wanted_names, max_depth=EXTRA_SCAN_MAX_DEPTH):
                     continue
                 keep.append(name)
             dirnames[:] = keep
-            info["scanned_files"] += len(filenames)
+            scanned += len(filenames)
             for filename in filenames:
-                key = _exact_name_key(filename)
-                if key not in wanted_names:
+                if Path(filename).suffix.lower() not in DOC_EXTENSIONS:
                     continue
+                key = _exact_name_key(filename)
                 path = cur_path / filename
                 try:
                     stat = path.stat()
                 except OSError:
                     continue
-                info["name"].setdefault(key, []).append(
+                all_names.setdefault(key, []).append(
                     (stat.st_mtime, path, stat.st_size))
+    with _EXTRA_SCAN_CACHE_LOCK:
+        _EXTRA_SCAN_CACHE.update({
+            "at": time.monotonic(), "dirs_key": dirs_key, "all_names": all_names,
+            "dirs": scanned_dirs, "scanned": scanned, "truncated": truncated,
+        })
+    info["dirs"] = scanned_dirs
+    info["scanned_files"] = scanned
+    info["truncated"] = truncated
+    for k in wanted_names:
+        vals = all_names.get(k)
+        if vals:
+            info["name"][k] = list(vals)
     info["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
     return info
 
@@ -4868,7 +5030,7 @@ def _reset_ai_dir(folder, export_root):
 
 def precise_export(cfg, acc, cid, name=None, ids=None, zip_mode="timestamp",
                    lite_mode="auto", progress=None, items=None,
-                   live_dir=None, since_ts=0):
+                   live_dir=None, since_ts=0, allow_extra_scan=True):
     """Export selected messages + exact attachments as ONE .zip in export_root.
 
     The temporary work directory lives under runtime/tmp_export and is always
@@ -4955,9 +5117,11 @@ def precise_export(cfg, acc, cid, name=None, ids=None, zip_mode="timestamp",
     def ensure_extra_index():
         nonlocal extra_index
         if extra_index is None:
-            extra_index = build_extra_scan_index(cfg, wanted_names)
-            report(f"③b 企微缓存未命中，正在浅层补扫本机常用目录"
-                   f"（{len(extra_index['dirs'])} 个目录 / 最多 {EXTRA_SCAN_MAX_DEPTH} 层）…")
+            extra_index = build_extra_scan_index(
+                cfg, wanted_names, cached_only=(not allow_extra_scan))
+            if extra_index["dirs"]:
+                report(f"③b 企微缓存未命中，已复用/补扫本机常用目录"
+                       f"（{len(extra_index['dirs'])} 个目录 / 最多 {EXTRA_SCAN_MAX_DEPTH} 层）…")
         return extra_index
 
     export_root = Path(cfg["export_root"]).resolve()
@@ -5585,6 +5749,162 @@ def live_signature(acc):
     return {"main": _stat_sig(main), "wal": _stat_sig(str(main) + "-wal")}
 
 
+_AUX_LOCKS_GUARD = threading.Lock()
+_AUX_LOCKS = {}
+
+
+def _aux_lock_for(account_id):
+    aid = str(account_id or "")
+    with _AUX_LOCKS_GUARD:
+        lock = _AUX_LOCKS.get(aid)
+        if lock is None:
+            lock = threading.Lock()
+            _AUX_LOCKS[aid] = lock
+        return lock
+
+
+def aux_signature(acc):
+    """session.db / user.db 及其 -wal 侧车的文件水印，用于捕获新建群、群改名与新联系人。"""
+    ddir = Path(acc["data_dir"])
+    out = {}
+    for db_name in ("session.db", "user.db"):
+        p = ddir / db_name
+        out[db_name] = {
+            "main": _stat_sig(p),
+            "wal": _stat_sig(str(p) + "-wal"),
+        }
+    return out
+
+
+def sync_aux_dbs(acc, cfg, background=False):
+    """把原目录最新的 session.db / user.db（含 -wal 未合并页）原子解密到 dec 目录。
+
+    解决切换企业后「新建群 / 刚改群名 / 新外部联系人」滞留在 session.db-wal 里导致
+    刷新列表仍搜不到新群的问题；解密与 SQLite 完整性校验全程在锁外完成，仅在
+    最后毫秒级原子替换时短持单账号锁，绝不阻塞 message.db 读写。
+    """
+    from wxwork_crypto import decrypt_database
+
+    aid = str(acc.get("id") or "")
+    ddir = Path(acc["data_dir"])
+    dec_dir = Path(acc["decrypted_dir"])
+    dec_dir.mkdir(parents=True, exist_ok=True)
+    LIVE_STATE.mkdir(parents=True, exist_ok=True)
+    state_path = LIVE_STATE / f"{aid}_aux.json"
+
+    sig = aux_signature(acc)
+    try:
+        previous = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = {}
+
+    def _needed(prev_map, cur_sig):
+        items = []
+        for db_name in ("session.db", "user.db"):
+            src = ddir / db_name
+            if not src.is_file():
+                continue
+            dec = dec_dir / db_name
+            cur = {"main": list(cur_sig[db_name]["main"]),
+                   "wal": list(cur_sig[db_name]["wal"])}
+            if (not dec.is_file()) or prev_map.get(db_name) != cur:
+                items.append(db_name)
+        return items
+
+    if not _needed(previous, sig):
+        return False, "unchanged"
+
+    lock = _aux_lock_for(aid)
+    acquired = lock.acquire(blocking=False) if background else lock.acquire(timeout=15.0)
+    if not acquired:
+        return False, "busy"
+
+    updated = []
+    try:
+        sig = aux_signature(acc)
+        try:
+            previous = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = {}
+        need = _needed(previous, sig)
+        if not need:
+            return False, "unchanged"
+
+        key_hex = str(acc.get("key") or "").strip()
+        key_bytes = None
+        if key_hex:
+            try:
+                kb = bytes.fromhex(key_hex)
+                if len(kb) == 16:
+                    key_bytes = kb
+            except ValueError:
+                key_bytes = None
+        if key_bytes is None:
+            if background:
+                return False, "no_key"
+            key_hex = ensure_key(acc, cfg)
+            key_bytes = bytes.fromhex(key_hex)
+
+        new_state = dict(previous)
+        verify_table = {
+            "session.db": "conversation_table",
+            "user.db": "user_table",
+        }
+        for db_name in need:
+            src = ddir / db_name
+            dec = dec_dir / db_name
+            staged = dec_dir / f".wecom-aux-{db_name}-{os.getpid()}-{threading.get_ident()}.tmp"
+            try:
+                decrypt_database(str(src), str(staged), key_bytes, reader=_read_shared_file)
+                probe = connect_readonly(staged, immutable=True)
+                try:
+                    probe.execute(f"SELECT COUNT(*) FROM {verify_table[db_name]}").fetchone()
+                finally:
+                    probe.close()
+                _clean_sqlite_sidecars(dec)
+                _replace_file_retry(staged, dec)
+                _clean_sqlite_sidecars(dec)
+                new_state[db_name] = {
+                    "main": list(sig[db_name]["main"]),
+                    "wal": list(sig[db_name]["wal"]),
+                }
+                updated.append(db_name)
+            except Exception:
+                # 某库正被企微瞬时改写或密钥失效时保留旧解密库，绝不破坏已有会话列表
+                continue
+            finally:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if updated:
+            new_state["synced_at"] = time.time()
+            try:
+                _atomic_write_text(state_path, json.dumps(new_state, ensure_ascii=False))
+            except OSError:
+                pass
+            _CORP_NAME_CACHE.pop(aid, None)
+            _LIVE_CONVS_MERGE_CACHE.pop(aid, None)
+            # 顺手就地重富化 conv_<aid>.json，后台同步完成即可秒出新群与新群名
+            target = CACHE / f"conv_{aid}.json"
+            if target.is_file():
+                try:
+                    cached = json.loads(target.read_text(encoding="utf-8"))
+                    cinfo = _resolve_account_corp_info(acc)
+                    merged = _merge_live_convs(acc, cached.get("conversations", []), cinfo["corp_name"])
+                    cached["conversations"] = enrich_conversations(acc, cfg, merged)
+                    cached["updated"] = time.time()
+                    _atomic_write_text(target, json.dumps(cached, ensure_ascii=False))
+                    _LIVE_CONVS_MERGE_CACHE.pop(aid, None)
+                except (OSError, ValueError):
+                    pass
+    finally:
+        lock.release()
+
+    return bool(updated), ("+".join(updated) if updated else "unchanged")
+
+
 def _wal_checksum(data, byteorder, state=(0, 0)):
     import struct
     first, second = state
@@ -6115,8 +6435,37 @@ def main():
 CODEX_DEFAULT_ROOT = Path(r"D:\AI在办项目")
 CODEX_FALLBACK_ROOT = Path.home() / "Documents" / "ChatGPT" / "单子"
 CODEX_INTERVAL_SECONDS = 3   # 水印检查周期（无变化时只做文件 stat，<5ms）
-_CODEX_LOCK = threading.Lock()
+_CODEX_LOCK = threading.RLock()
 _CODEX_LAST_TICK = {"at": 0.0, "runs": 0}
+
+
+def _patch_codex_project(project_id, patch, background=False):
+    """毫秒级合并写回单个项目字段：绝不覆盖并发刚改好的 alias_note / last_sent_count。"""
+    with codex_lock(background=background):
+        fresh_cfg = load_config()
+        target = next((p for p in fresh_cfg.get("codex_projects") or []
+                       if p.get("id") == project_id), None)
+        if target is None:
+            return None, fresh_cfg
+        target.update(patch)
+        save_config(fresh_cfg)
+        return dict(target), fresh_cfg
+
+
+def _sync_fields_patch(project, extra=None):
+    """提取 build_live_folder 产生的元数据字段，用于无竞态合并回 config.json。"""
+    keys = (
+        "signature", "conv_fingerprint", "cache_fp", "last_update", "last_error",
+        "sync_pending", "last_sync_method", "stats", "quick_fp",
+        "last_skip_reason", "last_skip_at",
+        "last_write", "last_write_stats", "last_added",
+        "latest_preview", "latest_msg_ts", "latest_msg_time", "latest_attach_no",
+        "dm_locked", "has_dm", "has_group", "dm_locked_count", "main_group",
+    )
+    out = {k: project[k] for k in keys if k in project}
+    if extra:
+        out.update(extra)
+    return out
 _AI_TARGETS = ("codex", "antigravity")
 _AI_TARGET_LABEL = {"codex": "Codex", "antigravity": "反重力"}
 
@@ -6455,12 +6804,17 @@ def _codex_quick_sync_impl(project_id):
             and _codex_fp_str(fingerprint) == project.get("quick_fp")):
         return _codex_quick_result(project, cached=True)   # 0.05 秒快返
 
-    # 绝不被后台重扫 / 其它项目慢任务卡住：锁繁忙直接按已落盘数据温和返回
-    if not _CODEX_LOCK.acquire(blocking=False):
-        _codex_log(f"{project.get('name')} quick-sync 锁繁忙，按已落盘数据继续")
+    # 单项目非阻塞微锁：绝不被其它大单的重建阻塞；仅本项目正重建时立即温和降级返回已落盘数据
+    plock = _project_lock_for(project_id)
+    if not plock.acquire(blocking=False):
+        _codex_log_throttled(
+            f"qsync_busy:{project_id}",
+            f"{project.get('name')} quick-sync 单项目锁繁忙，按已落盘数据继续",
+            interval=30.0,
+        )
         return _codex_quick_result(
             project, cached=True, degraded=True,
-            note="后台正忙，已按当前最新落盘数据继续")
+            note="该项目正在后台刷新，已按当前最新落盘数据继续")
     try:
         cfg = load_config()
         project = next((p for p in cfg.get("codex_projects") or []
@@ -6473,7 +6827,7 @@ def _codex_quick_sync_impl(project_id):
                 and _codex_fp_str(fingerprint) == project.get("quick_fp")):
             return _codex_quick_result(project, cached=True)
         try:
-            # 非阻塞读源库：后台刷新/重扫持有 db_lock 时立刻温和降级，绝不卡 HTTP 8 秒超时
+            # 非阻塞读源库：后台刷新/重扫持有 db_lock 时立刻温和降级，绝不卡 HTTP 超时
             details = _codex_sync_sources(cfg, project, background=True)
         except BusySkip:
             return _codex_quick_result(
@@ -6493,23 +6847,30 @@ def _codex_quick_sync_impl(project_id):
                 and conv_after == project.get("conv_fingerprint")
                 and (not project.get("cache_fp")
                      or cache_after == project.get("cache_fp"))):
-            project["signature"] = codex_signature(cfg, project)
-            project["cache_fp"] = cache_after
-            project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-            save_config(cfg)
-            return _codex_quick_result(project, cached=True)
+            updated, _ = _patch_codex_project(project_id, {
+                "signature": codex_signature(cfg, project),
+                "cache_fp": cache_after,
+                "quick_fp": _codex_fp_str(_codex_quick_fingerprint(cfg, project)),
+            })
+            return _codex_quick_result(updated or project, cached=True)
         try:
-            result = build_live_folder(cfg, project)
+            # quick-sync 跳过耗时 8s 磁盘补扫（仅复用热缓存），保证秒级响应绝不超时
+            result = build_live_folder(cfg, project, allow_extra_scan=False)
         except _CodexTransientEmpty as exc:
             # 硬保护：保留原活目录快照，仍返回有效基准数据，不陷入报错重试
-            project["last_skip_reason"] = str(exc)
-            project["last_skip_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            project["sync_pending"] = False
-            project["last_error"] = ""
-            project["quick_fp"] = _codex_fp_str(fingerprint)
-            save_config(cfg)
-            _codex_log(f"{project.get('name')} {exc}（quick-sync 保留快照）")
-            return {**_codex_quick_result(project, cached=True),
+            updated, _ = _patch_codex_project(project_id, {
+                "last_skip_reason": str(exc),
+                "last_skip_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "sync_pending": False,
+                "last_error": "",
+                "quick_fp": _codex_fp_str(fingerprint),
+            })
+            _codex_log_throttled(
+                f"empty_qsync:{project_id}",
+                f"{project.get('name')} {exc}（quick-sync 保留快照）",
+                interval=3600.0,
+            )
+            return {**_codex_quick_result(updated or project, cached=True),
                     "degraded": True,
                     "note": "解密库暂缺该会话，已保留原活目录快照"}
         project["signature"] = codex_signature(cfg, project)
@@ -6521,8 +6882,8 @@ def _codex_quick_sync_impl(project_id):
         project["last_sync_method"] = ",".join(d["method"] for d in details)
         project["stats"] = _codex_stats(result)
         project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-        save_config(cfg)
-        _write_root_overviews(cfg)
+        updated, fresh_cfg = _patch_codex_project(project_id, _sync_fields_patch(project))
+        _write_root_overviews(fresh_cfg)
         recent = result.get("recent_messages") or []
         files = result.get("files") or []
         latest_time = recent[-1].get("time", "") if recent else ""
@@ -6535,9 +6896,9 @@ def _codex_quick_sync_impl(project_id):
                 "messages": result.get("messages"),
                 "attachments": result.get("attachments_ok"),
                 "content_changed": result.get("content_changed"),
-                "project": dict(project)}
+                "project": dict(updated or project)}
     finally:
-        _CODEX_LOCK.release()
+        plock.release()
 
 
 def codex_signature(cfg, project):
@@ -6660,19 +7021,55 @@ def _detect_intent_tags(text="", attachments=None, ct=0):
     return tags
 
 
-_STAGE_DONE_WORDS = ("已收货", "已完成", "已定稿", "已交付", "已完结")
-_STAGE_ACTIVE_WORDS = ("返修", "待确认", "制作中", "待交付", "进行中", "优化中", "初稿", "终稿")
+_STAGE_PAUSED_WORDS = ("暂过", "冻结", "暂停", "搁置")
+_STAGE_PENDING_WORDS = ("未开工", "待启动", "未启动", "确认启动", "启动顺序", "待定", "排队")
+_STAGE_ACTIVE_WORDS = (
+    "返修", "制作中", "进行中", "渲染中", "优化中", "建模中", "修改中",
+    "初稿已交", "初稿待", "终稿待", "推进中", "打样", "待过图", "待确认",
+    "待审核", "待甲方", "待反馈", "待验收", "刚交付",
+)
+_STAGE_ACTIVE_WAIT_RE = re.compile(r"待.{0,8}(?:过图|确认|审核|甲方|反馈|验收|通知|回复)")
+_STAGE_DONE_WORDS = ("已收货", "已定稿", "已验收", "已完结", "已完成", "已通过", "已终稿")
+_STAGE_ACTIVE_TASK_RE = re.compile(
+    r"^\s*>?\s*(?:当前执行|正在执行|当前进度|进行中任务)[：:]\s*(.+)$",
+    re.MULTILINE,
+)
+_ACTIVE_TASK_IDLE_WORDS = ("待客户", "等待客户", "待甲方", "待确认", "待过图", "已收货", "已完成", "暂停", "空闲")
+
+
+def _classify_stage_status(status):
+    """严格 4 态优先级：paused > pending > active > done（杜绝冻结期/待过图期判反）。"""
+    st = str(status or "").strip()
+    if not st:
+        return "pending"
+    if any(w in st for w in _STAGE_PAUSED_WORDS):
+        return "paused"
+    if (any(w in st for w in _STAGE_PENDING_WORDS)
+            and not any(w in st for w in ("初稿", "终稿", "已交", "返修", "制作中", "优化中", "渲染中"))):
+        return "pending"
+    if any(w in st for w in _STAGE_ACTIVE_WORDS) or bool(_STAGE_ACTIVE_WAIT_RE.search(st)):
+        return "active"
+    if any(w in st for w in _STAGE_DONE_WORDS) or ("已交付" in st and "待" not in st):
+        return "done"
+    if any(w in st for w in ("初稿", "终稿")):
+        return "active"
+    return "pending"
 
 
 def parse_project_stages(folder):
-    """安全解析项目根目录的 000_分期进度.md（无文件或格式自由时优雅兼容，绝不报错）。"""
+    """安全解析项目根目录的 000_分期进度.md（严格 4 态 + 顶部实时任务行，优雅兼容绝不报错）。"""
     empty = {
         "exists": False,
         "stages": [],
         "total_stages": 0,
         "done_stages": 0,
+        "paused_stages": 0,
         "current_stage": "",
         "stage_status": "",
+        "stage_state": "",
+        "active_task": "",
+        "active_task_live": False,
+        "active_task_at": "",
         "summary": "",
     }
     if not folder:
@@ -6681,9 +7078,22 @@ def parse_project_stages(folder):
     if not stage_file.is_file():
         return empty
     try:
+        st_file = stage_file.stat()
         raw = stage_file.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return empty
+
+    # 解析顶部实时任务行：> 当前执行：第2期 方案细化 · 调整配色与渲染出图（13:15）
+    active_task = ""
+    active_task_live = False
+    active_task_at = time.strftime("%H:%M", time.localtime(st_file.st_mtime))
+    tm = _STAGE_ACTIVE_TASK_RE.search(raw)
+    if tm:
+        active_task = tm.group(1).strip().strip("`* ")[:90]
+        if (active_task and active_task not in ("无", "-", "—", "暂无")
+                and not any(w in active_task for w in _ACTIVE_TASK_IDLE_WORDS)
+                and (time.time() - st_file.st_mtime) <= 7200):
+            active_task_live = True
 
     stages = []
     # ① 优先解析标准 Markdown 表格：| 期号 | 名称 | 核心目标 | 当前状态 | 交付子目录 |
@@ -6705,16 +7115,17 @@ def parse_project_stages(folder):
             status, goal = goal, ""
         if not code and not name:
             continue
-        is_done = any(w in status for w in _STAGE_DONE_WORDS)
-        is_active = (not is_done) and any(w in status for w in _STAGE_ACTIVE_WORDS)
+        state = _classify_stage_status(status)
         stages.append({
             "code": code,
             "name": name,
             "goal": goal,
             "status": status or "待启动",
             "subdir": subdir,
-            "is_done": is_done,
-            "is_active": is_active,
+            "state": state,
+            "is_done": state == "done",
+            "is_paused": state == "paused",
+            "is_active": state == "active",
         })
 
     # ② 兜底解析列表形式：- 第1期 主区域 [初稿返修中] ...
@@ -6729,20 +7140,25 @@ def parse_project_stages(folder):
             code = re.sub(r"\s+", "", m.group(1))
             name = (m.group(2) or "").strip()
             status = (m.group(3) or "待启动").strip()
-            is_done = any(w in status for w in _STAGE_DONE_WORDS)
-            is_active = (not is_done) and any(w in status for w in _STAGE_ACTIVE_WORDS)
+            state = _classify_stage_status(status)
             stages.append({
                 "code": code, "name": name, "goal": "", "status": status,
-                "subdir": "", "is_done": is_done, "is_active": is_active,
+                "subdir": "", "state": state,
+                "is_done": state == "done",
+                "is_paused": state == "paused",
+                "is_active": state == "active",
             })
 
     if not stages:
-        return {**empty, "exists": True}
+        return {**empty, "exists": True, "active_task": active_task,
+                "active_task_live": active_task_live, "active_task_at": active_task_at}
 
-    done_count = sum(1 for s in stages if s["is_done"])
+    done_count = sum(1 for s in stages if s["state"] == "done")
+    paused_count = sum(1 for s in stages if s["state"] == "paused")
     current = (
-        next((s for s in stages if s["is_active"]), None)
-        or next((s for s in stages if not s["is_done"]), None)
+        next((s for s in stages if s["state"] == "active"), None)
+        or next((s for s in stages if s["state"] == "pending"), None)
+        or next((s for s in reversed(stages) if s["state"] == "paused"), None)
         or stages[-1]
     )
     label = (f"{current['code']}·{current['name']}"
@@ -6755,8 +7171,13 @@ def parse_project_stages(folder):
         "stages": stages,
         "total_stages": len(stages),
         "done_stages": done_count,
+        "paused_stages": paused_count,
         "current_stage": label,
         "stage_status": st_text,
+        "stage_state": current.get("state") or "pending",
+        "active_task": active_task,
+        "active_task_live": active_task_live,
+        "active_task_at": active_task_at,
         "summary": summary,
     }
 
@@ -7111,9 +7532,24 @@ def _write_project_dashboard(project, result=None, folder=None, stats=None):
          + ("" if blurry > 0 else " · 图片全部高清")),
     ]
     if stage_info.get("current_stage"):
+        _st_icons = {"done": "✅", "paused": "⏸", "active": "▶", "pending": "○"}
+        _st_list = stage_info.get("stages") or []
+        if len(_st_list) >= 2:
+            _strip = " → ".join(
+                f"{_st_icons.get(s.get('state'), '○')} {s.get('code') or ''}·{s.get('name') or ''}"
+                for s in _st_list
+            )
+            lines.append(
+                f"- **分期进度**：{_strip}（当前：`{stage_info['current_stage']}` · **{stage_info.get('stage_status') or '进行中'}**，已收货 {stage_info.get('done_stages', 0)}/{stage_info.get('total_stages', 0)} 期）"
+            )
+        else:
+            lines.append(
+                f"- **分期进度**：📍 `{stage_info['current_stage']}` · **{stage_info.get('stage_status') or '进行中'}**"
+                f"（已收货 {stage_info.get('done_stages', 0)}/{stage_info.get('total_stages', 0)} 期）"
+            )
+    if stage_info.get("active_task"):
         lines.append(
-            f"- **分期进度**：📍 `{stage_info['current_stage']}` · **{stage_info.get('stage_status') or '进行中'}**"
-            f"（已收货 {stage_info.get('done_stages', 0)}/{stage_info.get('total_stages', 0)} 期）"
+            f"- **当前执行**：{'🔵 ' if stage_info.get('active_task_live') else ''}{stage_info['active_task']}"
         )
     if blurry > 0:
         lines.append(
@@ -7223,7 +7659,7 @@ def _codex_guard_empty(project, picked):
     raise RuntimeError("起始时间之后没有任何消息，请放宽范围")
 
 
-def build_live_folder(cfg, project, progress=None):
+def build_live_folder(cfg, project, progress=None, allow_extra_scan=True):
     """重算活目录（幂等）：按起始时间取各会话全量消息，交给 precise_export 就地输出。
 
     不打 ZIP、不生成轻量包；md 原子写、附件内容未变则跳过复制。编号按真实时间
@@ -7259,11 +7695,13 @@ def build_live_folder(cfg, project, progress=None):
         if len(active) == 1:
             result = precise_export(cfg, acc0, first["cid"], name=project["name"],
                                     ids=first["ids"], live_dir=str(folder),
-                                    since_ts=since, progress=progress)
+                                    since_ts=since, progress=progress,
+                                    allow_extra_scan=allow_extra_scan)
         else:
             result = precise_export(cfg, acc0, first["cid"], name=project["name"],
                                     ids=[], items=active, live_dir=str(folder),
-                                    since_ts=since, progress=progress)
+                                    since_ts=since, progress=progress,
+                                    allow_extra_scan=allow_extra_scan)
     else:
         acc = _find_acc(cfg, scope.get("account") or "")
         if acc is None or not scope.get("cid"):
@@ -7276,7 +7714,7 @@ def build_live_folder(cfg, project, progress=None):
         _codex_guard_empty(project, picked)
         result = precise_export(cfg, acc, scope["cid"], name=project["name"],
                                 ids=picked, live_dir=str(folder), since_ts=since,
-                                progress=progress)
+                                progress=progress, allow_extra_scan=allow_extra_scan)
     _write_live_changes(project, result, folder)
     _codex_refresh_meta(project, result)
     _write_project_dashboard(project, result=result, folder=folder,
@@ -7724,6 +8162,7 @@ def codex_start(spec):
     同软件同会话 → 刷新原目录（already_exists）；跨软件同会话 → 拦截并返回
     conflict_other_target，避免两个 AI 同时改同一份稿。
     """
+    existing_same = None
     with codex_lock():
         cfg = load_config()
         if _codex_ensure_config(cfg):
@@ -7749,26 +8188,8 @@ def codex_start(spec):
                     if old_target != target:
                         conflict, conflict_target = existing, old_target
                         break
-                    # ① 同一软件下完全相同会话组合 → 先同步源库再立即刷新原目录
-                    try:
-                        _codex_sync_sources(cfg, existing)
-                    except Exception:
-                        pass
-                    result = build_live_folder(cfg, existing)
-                    existing["signature"] = codex_signature(cfg, existing)
-                    existing["conv_fingerprint"] = _codex_project_fingerprint(cfg, existing)
-                    existing["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    existing["last_error"] = ""
-                    existing["sync_pending"] = False
-                    existing["stats"] = _codex_stats(result)
-                    existing["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, existing))
-                    save_config(cfg)
-                    _write_root_overviews(cfg)
-                    return {"already_exists": True, "target": target,
-                            "project": dict(existing),
-                            "result": {"messages": result.get("messages"),
-                                       "attachments_ok": result.get("attachments_ok"),
-                                       "folder": str(existing["folder"])}}
+                    existing_same = dict(existing)
+                    break
             if conflict is not None:
                 # ② 同一组会话已在另一个软件下同步 → 拦截，绝不新建冲突目录
                 return {"conflict_other_target": True,
@@ -7777,55 +8198,100 @@ def codex_start(spec):
                         "existing_target_label": _AI_TARGET_LABEL[conflict_target],
                         "project": dict(conflict)}
 
-        # ③ 真正新建（只有目录名撞车才加时间戳）
-        raw_name = str(spec.get("name") or "").strip()
-        if raw_name:
-            name = safe_name(raw_name)[:40]
-        else:
-            # 合并模式留空时，默认目录名必须优先取 R: 客户群名，绝不取 S: 客服私聊名
-            group_name = next((str(e.get("name") or "") for e in entries
-                               if _codex_is_group(e.get("cid"))), "")
-            name = safe_name(_short_export_label(
-                group_name or spec.get("default_name") or "AI在办"))[:12]
-        folder = root / name
-        if any(str(p.get("folder", "")).casefold() == str(folder).casefold()
-               and p.get("status") == "running" for p in projects):
-            folder = root / f"{name}_{time.strftime('%H%M%S')}"
-        # 新项目自动分配下一个递增序号（#08、#09…），不动任何已有项目
-        used = {int(p["order_no"]) for p in projects
-                if str(p.get("order_no") or "").isdigit()}
-        next_no = max(int(cfg.get("codex_seq_counter") or 0),
-                      max(used) if used else 0) + 1
-        while next_no in used:
-            next_no += 1
-        cfg["codex_seq_counter"] = next_no
-        project = {
-            "id": uuid.uuid4().hex[:12], "name": folder.name,
-            "order_no": next_no, "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "root": str(root), "folder": str(folder), "scope": scope,
-            "target": target, "accounts": accounts,
-            "range": spec.get("range") or "7d",
-            "range_start": spec.get("start") or "",
-            "range_end": spec.get("end") or "",
-            "since_ts": codex_since(spec.get("range") or "7d",
-                                    spec.get("start"), spec.get("end")),
-            "status": "running", "signature": {}, "created":
-                time.strftime("%Y-%m-%d %H:%M:%S"),
-            "last_update": "", "last_error": "", "stats": {},
-        }
-        _codex_prepare_locks(cfg, project)
-        result = build_live_folder(cfg, project)
+        if existing_same is None:
+            # ③ 真正新建（只有目录名撞车才加时间戳）
+            raw_name = str(spec.get("name") or "").strip()
+            if raw_name:
+                name = safe_name(raw_name)[:40]
+            else:
+                # 合并模式留空时，默认目录名必须优先取 R: 客户群名，绝不取 S: 客服私聊名
+                group_name = next((str(e.get("name") or "") for e in entries
+                                   if _codex_is_group(e.get("cid"))), "")
+                name = safe_name(_short_export_label(
+                    group_name or spec.get("default_name") or "AI在办"))[:12]
+            folder = root / name
+            if any(str(p.get("folder", "")).casefold() == str(folder).casefold()
+                   and p.get("status") == "running" for p in projects):
+                folder = root / f"{name}_{time.strftime('%H%M%S')}"
+            # 新项目自动分配下一个递增序号（#08、#09…），不动任何已有项目
+            used = {int(p["order_no"]) for p in projects
+                    if str(p.get("order_no") or "").isdigit()}
+            next_no = max(int(cfg.get("codex_seq_counter") or 0),
+                          max(used) if used else 0) + 1
+            while next_no in used:
+                next_no += 1
+            cfg["codex_seq_counter"] = next_no
+            project = {
+                "id": uuid.uuid4().hex[:12], "name": folder.name,
+                "order_no": next_no, "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "root": str(root), "folder": str(folder), "scope": scope,
+                "target": target, "accounts": accounts,
+                "range": spec.get("range") or "7d",
+                "range_start": spec.get("start") or "",
+                "range_end": spec.get("end") or "",
+                "since_ts": codex_since(spec.get("range") or "7d",
+                                        spec.get("start"), spec.get("end")),
+                "status": "running", "signature": {}, "created":
+                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                "last_update": "", "last_error": "", "stats": {},
+            }
+            _codex_prepare_locks(cfg, project)
+            projects.append(project)
+            save_config(cfg)
+
+    if existing_same is not None:
+        # ① 同一软件下完全相同会话组合 → 只持单项目微锁刷新原目录，绝不阻塞其它项目
+        pid = existing_same["id"]
+        with project_lock(pid):
+            cfg = load_config()
+            live = next((p for p in cfg.get("codex_projects") or [] if p.get("id") == pid), existing_same)
+            try:
+                _codex_sync_sources(cfg, live)
+            except Exception:
+                pass
+            result = build_live_folder(cfg, live)
+            live["signature"] = codex_signature(cfg, live)
+            live["conv_fingerprint"] = _codex_project_fingerprint(cfg, live)
+            live["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            live["last_error"] = ""
+            live["sync_pending"] = False
+            live["stats"] = _codex_stats(result)
+            live["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, live))
+            updated, fresh_cfg = _patch_codex_project(pid, _sync_fields_patch(live))
+            _write_root_overviews(fresh_cfg)
+            return {"already_exists": True, "target": target,
+                    "project": dict(updated or live),
+                    "result": {"messages": result.get("messages"),
+                               "attachments_ok": result.get("attachments_ok"),
+                               "folder": str(live["folder"])}}
+
+    pid = project["id"]
+    with project_lock(pid):
+        cfg = load_config()
+        try:
+            result = build_live_folder(cfg, project)
+        except Exception:
+            # 首次创建若失败则回滚配置占位，避免留下空壳
+            with codex_lock():
+                fresh_cfg = load_config()
+                fresh_cfg["codex_projects"] = [
+                    p for p in (fresh_cfg.get("codex_projects") or []) if p.get("id") != pid
+                ]
+                save_config(fresh_cfg)
+            raise
         project["signature"] = codex_signature(cfg, project)
+        project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
+        project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
         project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
         project["stats"] = _codex_stats(result)
-        projects.append(project)
-        save_config(cfg)
-        _write_root_overviews(cfg)
+        project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
+        updated, fresh_cfg = _patch_codex_project(pid, _sync_fields_patch(project, {"scope": project.get("scope")}))
+        _write_root_overviews(fresh_cfg)
         return {"already_exists": False, "conflict_other_target": False,
-                "target": target, "project": dict(project), "result": {
+                "target": target, "project": dict(updated or project), "result": {
                     "messages": result.get("messages"),
                     "attachments_ok": result.get("attachments_ok"),
-                    "folder": str(folder)}}
+                    "folder": str(project["folder"])}}
 
 
 def codex_rename_note(project_id, alias_note):
@@ -7863,131 +8329,134 @@ def codex_mark_sent(project_id, count=None):
 
 
 def codex_refresh(project_id):
-    """手动「立即刷新」：先同步原库/WAL → 刷新媒体缓存 → 重建活目录与最新预览。"""
-    with codex_lock():
+    """手动「立即刷新」：只持单项目微锁同步原库/WAL → 刷新媒体缓存 → 重建活目录，绝不阻塞其它项目。"""
+    with project_lock(project_id):
         cfg = load_config()
-        for project in cfg.get("codex_projects", []):
-            if project["id"] != project_id:
-                continue
-            try:
-                details = _codex_sync_sources(cfg, project)
-            except RuntimeError as exc:
-                if "节流" not in str(exc) and "pending" not in str(exc).lower():
-                    raise
-                time.sleep(2.1)
-                details = _codex_sync_sources(cfg, project)
-            invalidate_media_caches()
-            try:
-                result = build_live_folder(cfg, project)
-            except _CodexTransientEmpty as exc:
-                project["signature"] = codex_signature(cfg, project)
-                project["sync_pending"] = False
-                project["last_error"] = ""
-                project["last_skip_reason"] = str(exc)
-                project["last_skip_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-                save_config(cfg)
-                _codex_log(f"{project.get('name')} {exc}（手动刷新保留快照）")
-                return dict(project)
-            project["signature"] = codex_signature(cfg, project)
-            project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
-            project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
-            project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            project["last_error"] = ""
-            project["sync_pending"] = False
-            project["last_sync_method"] = ",".join(d["method"] for d in details)
-            project["stats"] = _codex_stats(result)
-            project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-            save_config(cfg)
-            _write_root_overviews(cfg)
-            return dict(project)
-    raise RuntimeError(f"找不到在办项目 {project_id}")
+        project = next((p for p in cfg.get("codex_projects", [])
+                        if p["id"] == project_id), None)
+        if project is None:
+            raise RuntimeError(f"找不到在办项目 {project_id}")
+        try:
+            details = _codex_sync_sources(cfg, project)
+        except RuntimeError as exc:
+            if "节流" not in str(exc) and "pending" not in str(exc).lower():
+                raise
+            time.sleep(2.1)
+            details = _codex_sync_sources(cfg, project)
+        invalidate_media_caches()
+        try:
+            result = build_live_folder(cfg, project, allow_extra_scan=True)
+        except _CodexTransientEmpty as exc:
+            updated, _ = _patch_codex_project(project_id, {
+                "signature": codex_signature(cfg, project),
+                "sync_pending": False,
+                "last_error": "",
+                "last_skip_reason": str(exc),
+                "last_skip_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "quick_fp": _codex_fp_str(_codex_quick_fingerprint(cfg, project)),
+            })
+            _codex_log(f"{project.get('name')} {exc}（手动刷新保留快照）")
+            return dict(updated or project)
+        project["signature"] = codex_signature(cfg, project)
+        project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
+        project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
+        project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        project["last_error"] = ""
+        project["sync_pending"] = False
+        project["last_sync_method"] = ",".join(d["method"] for d in details)
+        project["stats"] = _codex_stats(result)
+        project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
+        updated, fresh_cfg = _patch_codex_project(project_id, _sync_fields_patch(project))
+        _write_root_overviews(fresh_cfg)
+        return dict(updated or project)
 
 
 def codex_pull_dm(project_id):
-    """手动补拉客服私聊新消息：先同步源库，再把锁定水位更新到最新并刷新活目录 + 变化清单。"""
-    with codex_lock():
+    """手动补拉客服私聊新消息：单项目微锁同步源库并刷新活目录 + 变化清单。"""
+    with project_lock(project_id):
         cfg = load_config()
-        for project in cfg.get("codex_projects", []):
-            if project["id"] != project_id:
+        project = next((p for p in cfg.get("codex_projects", [])
+                        if p["id"] == project_id), None)
+        if project is None:
+            raise RuntimeError(f"找不到在办项目 {project_id}")
+        try:
+            _codex_sync_sources(cfg, project)
+        except Exception:
+            pass
+        pulled = []
+        for entry in _codex_scope_entries(project.get("scope")):
+            if not _codex_is_dm(entry.get("cid")):
                 continue
-            try:
-                _codex_sync_sources(cfg, project)
-            except Exception:
-                pass
-            pulled = []
-            for entry in _codex_scope_entries(project.get("scope")):
-                if not _codex_is_dm(entry.get("cid")):
-                    continue
-                cid = str(entry.get("cid"))
-                old = _mid_num(entry.get("locked_max_id"))
-                acc = _find_acc(cfg, entry.get("account"))
-                msgs = _message_index(cfg, acc, cid) if acc else []
-                latest = max((_mid_num(m["id"]) for m in msgs), default=old)
-                entry["locked_max_id"] = latest
-                entry["locked"] = True
-                entry["last_pull"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                pulled.append({
-                    "cid": cid, "from": old, "to": latest,
-                    "new_messages": sum(1 for m in msgs
-                                        if old < _mid_num(m["id"]) <= latest)})
-            _codex_prepare_locks(cfg, project)
-            result = build_live_folder(cfg, project)
-            project["signature"] = codex_signature(cfg, project)
-            project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
-            project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
-            project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            project["last_error"] = ""
-            project["sync_pending"] = False
-            project["stats"] = _codex_stats(result)
-            project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-            save_config(cfg)
-            _write_root_overviews(cfg)
-            return {"pulled": pulled, "messages": result.get("messages"),
-                    "project": dict(project)}
-        raise RuntimeError(f"找不到在办项目 {project_id}")
+            cid = str(entry.get("cid"))
+            old = _mid_num(entry.get("locked_max_id"))
+            acc = _find_acc(cfg, entry.get("account"))
+            msgs = _message_index(cfg, acc, cid) if acc else []
+            latest = max((_mid_num(m["id"]) for m in msgs), default=old)
+            entry["locked_max_id"] = latest
+            entry["locked"] = True
+            entry["last_pull"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            pulled.append({
+                "cid": cid, "from": old, "to": latest,
+                "new_messages": sum(1 for m in msgs
+                                    if old < _mid_num(m["id"]) <= latest)})
+        _codex_prepare_locks(cfg, project)
+        result = build_live_folder(cfg, project)
+        project["signature"] = codex_signature(cfg, project)
+        project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
+        project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
+        project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        project["last_error"] = ""
+        project["sync_pending"] = False
+        project["stats"] = _codex_stats(result)
+        project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
+        updated, fresh_cfg = _patch_codex_project(
+            project_id, _sync_fields_patch(project, {"scope": project.get("scope")}))
+        _write_root_overviews(fresh_cfg)
+        return {"pulled": pulled, "messages": result.get("messages"),
+                "project": dict(updated or project)}
 
 
 def codex_toggle_lock(project_id, cid=None, locked=None):
-    """切换客服私聊锁定；重新锁定时把水位刷新到当前最新，避免历史全量涌入。"""
-    with codex_lock():
+    """切换客服私聊锁定；重新锁定时把水位刷新到当前最新，单项目微锁不阻塞其它项目。"""
+    with project_lock(project_id):
         cfg = load_config()
-        for project in cfg.get("codex_projects", []):
-            if project["id"] != project_id:
+        project = next((p for p in cfg.get("codex_projects", [])
+                        if p["id"] == project_id), None)
+        if project is None:
+            raise RuntimeError(f"找不到在办项目 {project_id}")
+        try:
+            _codex_sync_sources(cfg, project)
+        except Exception:
+            pass
+        toggled = []
+        for entry in _codex_scope_entries(project.get("scope")):
+            if not _codex_is_dm(entry.get("cid")):
                 continue
-            try:
-                _codex_sync_sources(cfg, project)
-            except Exception:
-                pass
-            toggled = []
-            for entry in _codex_scope_entries(project.get("scope")):
-                if not _codex_is_dm(entry.get("cid")):
-                    continue
-                if cid and str(entry.get("cid")) != str(cid):
-                    continue
-                state = ((not bool(entry.get("locked")))
-                         if locked is None else bool(locked))
-                entry["locked"] = state
-                if state:
-                    entry["locked_max_id"] = _codex_latest_mid(
-                        cfg, entry.get("account"), str(entry.get("cid")))
-                toggled.append({"cid": str(entry.get("cid")), "locked": state})
-            if not toggled:
-                raise RuntimeError("该项目没有可切换的客服私聊会话")
-            _codex_prepare_locks(cfg, project)
-            result = build_live_folder(cfg, project)
-            project["signature"] = codex_signature(cfg, project)
-            project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
-            project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
-            project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            project["last_error"] = ""
-            project["sync_pending"] = False
-            project["stats"] = _codex_stats(result)
-            project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-            save_config(cfg)
-            _write_root_overviews(cfg)
-            return {"toggled": toggled, "project": dict(project)}
-        raise RuntimeError(f"找不到在办项目 {project_id}")
+            if cid and str(entry.get("cid")) != str(cid):
+                continue
+            state = ((not bool(entry.get("locked")))
+                     if locked is None else bool(locked))
+            entry["locked"] = state
+            if state:
+                entry["locked_max_id"] = _codex_latest_mid(
+                    cfg, entry.get("account"), str(entry.get("cid")))
+            toggled.append({"cid": str(entry.get("cid")), "locked": state})
+        if not toggled:
+            raise RuntimeError("该项目没有可切换的客服私聊会话")
+        _codex_prepare_locks(cfg, project)
+        result = build_live_folder(cfg, project)
+        project["signature"] = codex_signature(cfg, project)
+        project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
+        project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
+        project["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        project["last_error"] = ""
+        project["sync_pending"] = False
+        project["stats"] = _codex_stats(result)
+        project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
+        updated, fresh_cfg = _patch_codex_project(
+            project_id, _sync_fields_patch(project, {"scope": project.get("scope")}))
+        _write_root_overviews(fresh_cfg)
+        return {"toggled": toggled, "project": dict(updated or project)}
 
 
 def codex_add_scope(project_id, account, cid, *, name="", range_key="7d",
@@ -8007,7 +8476,7 @@ def codex_add_scope(project_id, account, cid, *, name="", range_key="7d",
         raise RuntimeError("缺少必要参数（project_id / account / cid）")
     range_clean = str(range_key or "7d").strip() or "7d"
 
-    with codex_lock():
+    with project_lock(pid):
         cfg = load_config()
         projects = cfg.get("codex_projects") or []
         project = next((p for p in projects
@@ -8101,7 +8570,12 @@ def codex_add_scope(project_id, account, cid, *, name="", range_key="7d",
         project["target"] = orig_target
         project["name"] = orig_name
         _codex_prepare_locks(cfg, project)
-        save_config(cfg)
+        _patch_codex_project(pid, {
+            "scope": project["scope"], "accounts": sync_accounts,
+            "dm_locked": project.get("dm_locked"), "has_dm": project.get("has_dm"),
+            "has_group": project.get("has_group"), "dm_locked_count": project.get("dm_locked_count"),
+            "main_group": project.get("main_group"),
+        })
 
         result = build_live_folder(cfg, project)
         project["signature"] = codex_signature(cfg, project)
@@ -8112,16 +8586,17 @@ def codex_add_scope(project_id, account, cid, *, name="", range_key="7d",
         project["sync_pending"] = False
         project["stats"] = _codex_stats(result)
         project["quick_fp"] = _codex_fp_str(_codex_quick_fingerprint(cfg, project))
-        save_config(cfg)
-        _write_root_overviews(cfg)
+        updated, fresh_cfg = _patch_codex_project(
+            pid, _sync_fields_patch(project, {"scope": project["scope"], "accounts": sync_accounts}))
+        _write_root_overviews(fresh_cfg)
 
-        pub_proj = {**dict(project),
-                    "scopes": _codex_public_scopes(cfg, project, conv_names)}
+        pub_proj = {**dict(updated or project),
+                    "scopes": _codex_public_scopes(fresh_cfg, updated or project, conv_names)}
         return {
             "ok": True,
             "added": new_entry,
             "auto_locked_dms": auto_locked_dms,
-            "folder_unchanged": str(project["folder"]) == orig_folder,
+            "folder_unchanged": str((updated or project)["folder"]) == orig_folder,
             "messages": result.get("messages"),
             "attachments": result.get("attachments_ok"),
             "project": pub_proj,
@@ -8141,7 +8616,7 @@ def codex_transfer(project_id, target):
     立即刷新活目录 → 恢复心跳。任何失败都不删原目录；占用时原样回滚。
     """
     key = _normalize_target(target)
-    with codex_lock():
+    with project_lock(project_id):
         cfg = load_config()
         project = next((p for p in cfg.get("codex_projects") or []
                         if p["id"] == project_id), None)
@@ -8189,14 +8664,14 @@ def codex_transfer(project_id, target):
                         "目录正被占用，请先关闭该文件夹窗口或正在读写它的软件后重试")
                 raise RuntimeError(f"目录移动失败，原目录已原样保留：{exc}")
 
-            # e) 原子更新 config（save_config 已是 .tmp + os.replace）
-            project["folder"] = str(dest)
-            project["root"] = str(dest_root)
-            project["target"] = key
-            project["name"] = dest.name
-            project["signature"] = {}      # 强制下一次心跳立即刷新
+            # e) 毫秒级原子更新 config（绝不阻塞其它项目）
+            move_patch = {
+                "folder": str(dest), "root": str(dest_root),
+                "target": key, "name": dest.name, "signature": {},
+            }
+            project.update(move_patch)
             try:
-                save_config(cfg)
+                _patch_codex_project(project_id, move_patch)
             except Exception:
                 os.rename(str(dest), str(src))   # 完整回滚，绝不留下半截状态
                 project["folder"] = old_folder
@@ -8213,15 +8688,16 @@ def codex_transfer(project_id, target):
                 project["stats"] = _codex_stats(result)
             except Exception as exc:
                 project["last_error"] = f"转移后刷新失败：{exc}"
-            save_config(cfg)
-            _write_root_overviews(cfg)
+            updated, fresh_cfg = _patch_codex_project(
+                project_id, _sync_fields_patch(project, move_patch))
+            _write_root_overviews(fresh_cfg)
         finally:
             _CODEX_TRANSFER_PAUSE.discard(project_id)
 
         return {"transferred": True, "already_there": False,
                 "from": old_folder, "to": str(dest), "target": key,
                 "target_label": _AI_TARGET_LABEL[key],
-                "suffix_note": suffix_note, "project": dict(project)}
+                "suffix_note": suffix_note, "project": dict(updated or project)}
 
 
 def codex_stop(project_id):
@@ -8977,9 +9453,9 @@ def codex_tick(background=False):
                 yielded_front = True
                 break
 
-            # 单项目微锁：仅锁当前这 1 个项目的 build_live_folder + save_config，耗时 ~0.5-1.5s 即释放
+            # 单项目微锁：仅锁当前这 1 个项目的 build_live_folder；配置落盘另用毫秒级 _patch_codex_project
             try:
-                with codex_lock(background=background):
+                with project_lock(pid, background=background):
                     fresh_cfg = load_config()
                     live_p = next(
                         (x for x in (fresh_cfg.get("codex_projects") or [])
@@ -8991,7 +9467,9 @@ def codex_tick(background=False):
                         skipped.append(pid)
                         continue
                     try:
-                        result = build_live_folder(fresh_cfg, live_p)
+                        # 后台 3s 自动增量不阻塞跑 8s 全盘补扫（仅复用 120s 热缓存），压低大单耗时
+                        result = build_live_folder(
+                            fresh_cfg, live_p, allow_extra_scan=(not background))
                         live_p["signature"] = {a: account_sigs[a] for a in aids}
                         live_p["conv_fingerprint"] = fingerprint
                         live_p["cache_fp"] = _codex_fp_str(_codex_cache_fp(fresh_cfg, live_p))
@@ -9004,7 +9482,7 @@ def codex_tick(background=False):
                         live_p["stats"] = _codex_stats(result)
                         live_p["quick_fp"] = _codex_fp_str(
                             _codex_quick_fingerprint(fresh_cfg, live_p))
-                        save_config(fresh_cfg)
+                        _patch_codex_project(pid, _sync_fields_patch(live_p), background=background)
                         refreshed.append(pid)
                         new_blurry = int((live_p.get("stats") or {}).get("blurry_thumbs") or 0)
                         new_missing = int((live_p.get("stats") or {}).get("missing") or 0)
@@ -9015,26 +9493,29 @@ def codex_tick(background=False):
                             6.0 if (new_blurry > 0 or (new_missing > 0 and is_recent_active))
                             else 120.0)
                     except _CodexTransientEmpty as exc:
-                        live_p["signature"] = {a: account_sigs[a] for a in aids}
-                        live_p["sync_pending"] = False
-                        live_p["last_error"] = ""
-                        live_p["last_skip_reason"] = str(exc)
-                        live_p["last_skip_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                        save_config(fresh_cfg)
+                        _patch_codex_project(pid, {
+                            "signature": {a: account_sigs[a] for a in aids},
+                            "sync_pending": False,
+                            "last_error": "",
+                            "last_skip_reason": str(exc),
+                            "last_skip_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        }, background=background)
                         skipped.append(pid)
                         _codex_log_throttled(
                             f"empty:{pid}",
                             f"{live_p.get('name')} {exc}（不覆盖活目录、不重试）",
-                            interval=300.0,
+                            interval=3600.0,
                         )
                     except Exception as exc:
-                        live_p["sync_pending"] = True
-                        live_p["last_error"] = f"上次同步待重试：{exc}"
-                        save_config(fresh_cfg)
+                        _patch_codex_project(pid, {
+                            "sync_pending": True,
+                            "last_error": f"上次同步待重试：{exc}",
+                        }, background=background)
                         _codex_log(f"{live_p.get('name')} 重导失败：{exc}（下轮自动补跑）")
             except BusySkip:
-                yielded_front = True
-                break
+                # 仅当前这 1 个项目正忙（如前台正在手点刷新），跳过它继续同步其它项目！
+                skipped.append(pid)
+                continue
             _CODEX_LAST_TICK["at"] = time.time()
 
         # ⑤ 轻量签名/报错字段批量落盘（毫秒级锁）
