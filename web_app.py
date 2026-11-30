@@ -65,6 +65,24 @@ TASK_TIMEOUT_SECONDS = 240  # 任何任务超过 4 分钟仍未收敛就自动�
 
 def start_task(fn, singleton_key=None, **kwargs):
     with TASKS_LOCK:
+        # 定期清理超过 30 分钟的已完成任务（上限 200 条），防止长跑内存持续上涨
+        if len(TASKS) > 120:
+            cutoff = time.time() - 1800
+            stale_ids = [
+                tid for tid, t in TASKS.items()
+                if t.get("status") != "running" and float(t.get("started_at") or 0) < cutoff
+            ]
+            for tid in stale_ids:
+                TASKS.pop(tid, None)
+                _TASK_FAIL.pop(tid, None)
+            if len(TASKS) > 200:
+                finished = sorted(
+                    ((float(t.get("started_at") or 0), tid)
+                     for tid, t in TASKS.items() if t.get("status") != "running")
+                )
+                for _, tid in finished[: max(0, len(TASKS) - 200)]:
+                    TASKS.pop(tid, None)
+                    _TASK_FAIL.pop(tid, None)
         if singleton_key:
             for existing_id, existing in TASKS.items():
                 if (existing.get("singleton_key") == singleton_key
@@ -264,7 +282,7 @@ def _trigger_bg_wal_sync(cfg, account_id):
 
 
 def status_refresher():
-    """后台刷新顶部状态快照；HTTP 只读内存，绝不因 tasklist/目录枚举卡住。"""
+    """后台刷新顶部状态快照；HTTP 只读内存，绝不因目录枚举/句柄扫描影响企业微信。"""
     while True:
         try:
             data = T.account_status(T.load_config())
@@ -272,7 +290,7 @@ def status_refresher():
                 _STATUS_CACHE.update({"at": time.time(), "data": data})
         except Exception as exc:
             log(f"[status] 快照刷新异常：{exc}")
-        time.sleep(2)
+        time.sleep(5)
 
 
 def task_codex_refresh(emit, project_id):
@@ -285,6 +303,34 @@ def task_codex_tick(emit):
     """异步全量检测在办清单，避免「刷新清单」按钮阻塞 HTTP 20 秒超时。"""
     emit("正在检测并刷新在办清单…")
     return T.codex_tick(background=False)
+
+
+def task_codex_start(emit, spec):
+    """异步开启/刷新 AI 在办活目录，HTTP <50ms 返回 task_id，绝不触发前端 20s 假超时。"""
+    emit("正在同步并创建 AI 在办目录…")
+    return T.codex_start(spec)
+
+
+def task_codex_add_scope(emit, project_id, account, cid, name="",
+                         range_key="7d", start=None, end=None):
+    """异步向已有在办项目追加群聊/私聊，彻底根治 20s HTTP 超时撕裂。"""
+    emit(f"正在向项目追加会话「{name or cid}」并增量同步…")
+    return T.codex_add_scope(
+        project_id, account, cid,
+        name=name, range_key=range_key, start=start, end=end,
+    )
+
+
+def task_codex_pull_dm(emit, project_id):
+    """异步补拉锁定客服私聊的新消息。"""
+    emit("正在补拉客服私聊新消息…")
+    return T.codex_pull_dm(project_id)
+
+
+def task_codex_transfer(emit, project_id, target):
+    """异步在 Codex ↔ 反重力根目录间原子转移项目。"""
+    emit("正在原子转移项目目录并刷新同步…")
+    return T.codex_transfer(project_id, target)
 
 
 def task_rescan(emit):
@@ -566,8 +612,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/sandbox-selftest":
                     return self._json(T.sandbox_delete_selftest())
                 if path == "/api/codex/start":
-                    with T.front_busy():
-                        return self._json(T.codex_start(body))
+                    scope_key = T._codex_scope_key((body.get("scope") or {}))
+                    skey = f"codex_start:{body.get('target') or 'codex'}:{scope_key}" if scope_key else "codex_start"
+                    return self._json({"task_id": start_task(
+                        task_codex_start, singleton_key=skey, spec=dict(body))})
                 if path == "/api/codex/refresh":
                     pid = str(body.get("id") or "")
                     return self._json({"task_id": start_task(
@@ -583,24 +631,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(T.codex_mark_sent(
                         body.get("id") or "", body.get("count")))
                 if path == "/api/codex/pull-dm":
-                    with T.front_busy():
-                        return self._json(T.codex_pull_dm(body.get("id") or ""))
+                    pid = str(body.get("id") or "")
+                    return self._json({"task_id": start_task(
+                        task_codex_pull_dm,
+                        singleton_key=(f"codex_pull_dm:{pid}" if pid else None),
+                        project_id=pid)})
                 if path == "/api/codex/toggle-lock":
                     with T.front_busy():
                         return self._json(T.codex_toggle_lock(
                             body.get("id") or "", body.get("cid"),
                             body.get("locked")))
                 if path == "/api/codex/add-scope":
-                    with T.front_busy():
-                        return self._json(T.codex_add_scope(
-                            body.get("project_id") or body.get("id") or "",
-                            body.get("account") or "",
-                            body.get("cid") or "",
-                            name=body.get("name") or "",
-                            range_key=body.get("range") or "7d",
-                            start=body.get("start"),
-                            end=body.get("end"),
-                        ))
+                    pid = str(body.get("project_id") or body.get("id") or "")
+                    cid_s = str(body.get("cid") or "")
+                    skey = f"codex_add_scope:{pid}:{cid_s}" if (pid and cid_s) else None
+                    return self._json({"task_id": start_task(
+                        task_codex_add_scope, singleton_key=skey,
+                        project_id=pid,
+                        account=body.get("account") or "",
+                        cid=cid_s,
+                        name=body.get("name") or "",
+                        range_key=body.get("range") or "7d",
+                        start=body.get("start"),
+                        end=body.get("end"),
+                    )})
                 if path == "/api/codex/audit-delivery":
                     with T.front_busy():
                         return self._json(T.codex_audit_delivery(
@@ -616,9 +670,12 @@ class Handler(BaseHTTPRequestHandler):
                             open_explorer=bool(body.get("open_explorer", True)),
                         ))
                 if path == "/api/codex/transfer":
-                    with T.front_busy():
-                        return self._json(T.codex_transfer(
-                            body.get("id") or "", body.get("target") or "codex"))
+                    pid = str(body.get("id") or "")
+                    tgt = str(body.get("target") or "codex")
+                    return self._json({"task_id": start_task(
+                        task_codex_transfer,
+                        singleton_key=(f"codex_transfer:{pid}" if pid else None),
+                        project_id=pid, target=tgt)})
                 if path == "/api/codex/stop":
                     with T.front_busy():
                         return self._json(T.codex_stop(body.get("id") or ""))
@@ -763,6 +820,19 @@ def main():
 
     log("=" * 56)
     log(f"本地服务启动：{url}")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.SetPriorityClass.restype = wintypes.BOOL
+            if k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
+                log("[perf] 后台服务 CPU 优先级已设为 BelowNormal，绝不抢占企业微信前台资源")
+        except Exception:
+            pass
     _sb = T.sandbox_status()
     log(f"[sandbox] sitecustomize_loaded={_sb['shim_loaded']} "
         f"restored_delete_primitives={_sb['restored']} "

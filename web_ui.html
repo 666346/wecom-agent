@@ -1335,7 +1335,8 @@ async function codexAction(btn){
     }
     if(act==='pull-dm'){
       if(!confirm('仅在客服私聊补充了本单资料时使用，确认拉取？')) return;
-      const d=await api('/api/codex/pull-dm',{id});
+      setMsg('正在补拉客服私聊新消息…');
+      const d=await apiTask('/api/codex/pull-dm',{id}, 180000);
       setMsg('已补拉私聊新消息：'+JSON.stringify(d.pulled||[]).slice(0,140));
       await codexStatus(); return;
     }
@@ -1349,7 +1350,8 @@ async function codexAction(btn){
       const to=btn.dataset.target==='antigravity'?'反重力':'Codex';
       if(!confirm('将把「'+(btn.dataset.name||'该项目')+'」整个文件夹完整移动到 '+to
         +' 根目录并继续同步（草稿、附件、交付给客户 全部一起过去，不丢文件）。确认转移？')) return;
-      const r=await api('/api/codex/transfer',{id,target:btn.dataset.target});
+      setMsg('正在原子转移项目目录至 '+to+'…');
+      const r=await apiTask('/api/codex/transfer',{id,target:btn.dataset.target}, 180000);
       if(r.already_there){ setMsg('该项目已在 '+to+'，无需转移'); return; }
       setMsg('已转移到新目录：'+r.to);
       showCodexPath(r.to,false);
@@ -1447,6 +1449,22 @@ async function openAddScopeModal(projectId){
   }
   renderAddScopeList();
 }
+async function apiTask(path, body, timeoutMs=180000){
+  const r=await api(path, body, 15000);
+  if(r && r.task_id){
+    const done=await waitTask(r.task_id, timeoutMs);
+    return (done && done.result) ? done.result : {};
+  }
+  return r || {};
+}
+function clearExportSelection(){
+  S.exportGroups.clear();
+  const nm=$('#codexName');
+  if(nm) nm.value='';
+  renderGroups();
+  updateExportSummary();
+  refreshCodexButton();
+}
 async function confirmAddScope(){
   if(!S.addScopeProject || !S.addScopePicked) return;
   const btn=$('#btnAddScopeConfirm');
@@ -1454,19 +1472,20 @@ async function confirmAddScope(){
   if(btn){ btn.disabled=true; btn.textContent='加入并同步中…'; }
   try{
     const rng=($('#addScopeRange')&&$('#addScopeRange').value)||'7d';
-    const r=await api('/api/codex/add-scope',{
+    const r=await apiTask('/api/codex/add-scope',{
       project_id:S.addScopeProject.id,
       account:S.addScopePicked.account,
       cid:S.addScopePicked.id,
       name:S.addScopePicked.name,
       range:rng,
-    });
+    }, 180000);
     const addedName=(r.added&&r.added.name)||S.addScopePicked.name;
     closeAddScopeModal();
     await codexStatus();
     setMsg('已追加会话「'+addedName+'」（项目当前共 '+(r.messages||0)+' 条消息，目录路径未改动）');
   }catch(e){
     setMsg('追加会话失败：'+e.message,true);
+    codexStatus().catch(()=>{});
     if(btn){ btn.disabled=false; btn.textContent=orig; }
   }finally{
     if(btn && btn.textContent==='加入并同步中…'){ btn.textContent=orig; }
@@ -1490,31 +1509,40 @@ async function doCodexStart(){
   const scope=codexScope();
   if(!scope){ setMsg('请先在左侧勾选导出会话或点选一个会话',true); return; }
   const entries=scope.items||[scope];
-  const hasGroup=entries.some(e=>String(e.cid||'').startsWith('R:'));
+  const groupEntries=entries.filter(e=>String(e.cid||'').startsWith('R:'));
+  const hasGroup=groupEntries.length>0;
   const hasDm=entries.some(e=>String(e.cid||'').startsWith('S:'));
+  const distinctAccounts=new Set(entries.map(e=>String(e.account||'')).filter(Boolean));
+  if(entries.length>=2 && (groupEntries.length>=2 || distinctAccounts.size>=2)){
+    const names=entries.map(e=>'· '+(e.name||e.cid)).join('\n');
+    if(!confirm('防串单确认：你当前同时勾选了以下 '+entries.length+' 个会话，将合并到同一个在办项目目录：\n'+names+'\n\n确认要合并开启？（若不小心多勾了上一个单子，请点取消并先清空左侧勾选）')) return;
+  }
   if(!hasGroup && hasDm){
     if(!confirm('提示：客服私聊窗口常会混入后续新派的其他单子，建议搭配对应客户群一起开启（私聊将自动锁定不追新），或确认仅锁定当前已选私聊范围？')) return;
   }
   const btn=$('#btnCodexStart'); btn.disabled=true; btn.dataset.busy='1';
+  const hadPicked=S.exportGroups.size>0;
   try{
-    const d=await api('/api/codex/start',{
+    const d=await apiTask('/api/codex/start',{
       name:$('#codexName').value.trim(),
       default_name:(scope.items?scope.items[0].name:scope.name), scope,
       target:S.liveTarget,
       range:S.range,
       start:$('#dtStart')?$('#dtStart').value:'', end:$('#dtEnd')?$('#dtEnd').value:''
-    }, 60000);
+    }, 180000);
     if(d.conflict_other_target){ showConflict(d); return; }
     const folder=d.project.folder;
+    // 同步成功后立刻清空左侧多选与项目名输入框，彻底避免上一单残留串进下一单
+    clearExportSelection();
     if(d.already_exists){
-      setMsg('该单子已在实时同步中，已为你刷新原目录');
+      setMsg('该单子已在实时同步中，已为你刷新原目录'+(hadPicked?'（已清空左侧勾选）':''));
       showCodexPath(folder, true);
       switchTab('codex');            // 直接展示原目录的完整操作按钮
     }else{
       const badge=$('#codexTabCount');
       if(badge) badge.textContent=String((parseInt(badge.textContent,10)||0)+1);
       showCodexPath(folder, false);
-      setMsg('已开启实时目录：'+folder);
+      setMsg('已开启实时目录：'+folder+(hadPicked?'（已自动清空左侧勾选，防串单）':''));
     }
     try{ await codexStatus(); }
     catch(e){ setMsg('清单刷新失败：'+(e.message||e),true); }
@@ -2106,6 +2134,10 @@ async function doRescan(){
 async function syncToggle(){
   const btn=$('#btnSync'), errbox=$('#syncError');
   const want=!S.syncEnabled;
+  const liveCount=((S.lastCodexStatus&&S.lastCodexStatus.projects)||[]).length;
+  if(want && liveCount>0){
+    if(!confirm('提醒：你当前已有 '+liveCount+' 个「AI 在办项目」在 3 秒自动实时同步，通常无需再开启旧版每 5 分钟批量打 ZIP（避免大群重复打包占用硬盘与 CPU，拖慢企业微信）。\n\n仍确认要开启旧版定时打 ZIP？（已纳入在办项目的群会自动跳过，不会重复打包）')) return;
+  }
   btn.disabled=true; btn.textContent=want?'正在开启…':'正在停止…';
   if(errbox){ errbox.style.display='none'; errbox.textContent=''; }
   try{
@@ -2302,8 +2334,9 @@ $('#btnTransferHere').addEventListener('click', async ()=>{
   if(!confirm('将把原项目整个文件夹完整移动到 '+to
     +' 根目录并继续同步，草稿、附件、交付给客户 全部一起过去，不丢文件。确认转移？')) return;
   try{
-    const r=await api('/api/codex/transfer',
-      {id:S.conflictProject.id,target:S.conflictTarget});
+    setMsg('正在原子转移项目目录至 '+to+'…');
+    const r=await apiTask('/api/codex/transfer',
+      {id:S.conflictProject.id,target:S.conflictTarget}, 180000);
     const bar=$('#conflictBar'); if(bar) bar.style.display='none';
     if(r.already_there){ setMsg('该项目已在 '+to+'，无需转移'); return; }
     setMsg('已转移到新目录：'+r.to);

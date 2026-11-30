@@ -959,12 +959,28 @@ def _sync_locked(cfg, force=False, background=False):
     if not cids:
         return {"skipped": True, "reason": "watch_groups.txt 为空", "changed": sorted(changed)}
 
+    # 已在 Tab 2「AI 在办项目」实时同步的会话自动跳过旧版 5 分钟大 ZIP 重复打包，避免双倍暴写硬盘
+    live_cids = set()
+    for proj in cfg.get("codex_projects") or []:
+        if proj.get("status") != "running":
+            continue
+        for entry in _codex_scope_entries(proj.get("scope")):
+            ecid = str(entry.get("cid") or "").strip()
+            if ecid:
+                live_cids.add(ecid)
+
+    old_conv_fps = dict(state.get("conv_fingerprints") or {})
+    new_conv_fps = dict(old_conv_fps)
+
     # 只对有变化的账号做一次短时 WAL/解密库同步（毫秒级占锁，随后立即释放 db_lock）
     synced_accounts = set()
     results, errors = [], []
     for cid in cids:
         if background and front_is_busy():
             raise BusySkip("前台操作进行中，5 分钟定时同步本轮主动让路")
+        if not force and str(cid) in live_cids:
+            results.append({"conversation_id": cid, "skipped": True, "reason": "already_in_live_project"})
+            continue
         acc, name = locate(cfg, cid)
         if not acc:
             errors.append(f"{cid}: 未在任何已解锁账号的会话列表中找到")
@@ -986,11 +1002,19 @@ def _sync_locked(cfg, force=False, background=False):
                 results.append({"conversation_id": cid, "skipped": True,
                                 "account": acc["id"], "name": name, "reason": "empty"})
                 continue
+            conv_key = f"{acc['id']}|{cid}"
+            conv_fp = f"{len(all_ids)}:{all_ids[-1]}"
+            if not force and old_conv_fps.get(conv_key) == conv_fp:
+                results.append({"conversation_id": cid, "skipped": True,
+                                "account": acc["id"], "name": name, "reason": "conv_unchanged"})
+                continue
             results.append(precise_export(cfg, acc, cid, name, all_ids, zip_mode="overwrite"))
+            new_conv_fps[conv_key] = conv_fp
         except Exception as exc:
             errors.append(f"{cid}: {exc}")
 
     state["fingerprints"] = fps
+    state["conv_fingerprints"] = new_conv_fps
     state["last_sync"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _atomic_write_text(STATE, json.dumps(state, ensure_ascii=False, indent=2))
     return {"skipped": False, "changed": sorted(changed), "results": results, "errors": errors,
@@ -1073,6 +1097,41 @@ def _read_shared_file(path):
             if not rd.value:
                 return b"".join(chunks)
             chunks.append(bytes(buf[:rd.value]))
+    finally:
+        k.CloseHandle(h)
+
+
+def _read_shared_head(path, max_bytes=4096):
+    """Windows 全共享只读文件头（FILE_SHARE_ALL），绝不与企业微信写库产生句柄共享冲突。"""
+    path = os.fspath(path)
+    if os.name != "nt":
+        with open(path, "rb") as handle:
+            return handle.read(max_bytes)
+    import ctypes
+    from ctypes import wintypes
+    GENERIC_READ = 0x80000000
+    SHARE_ALL = 0x07
+    k = ctypes.windll.kernel32
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                              wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k.ReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                           ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    k.ReadFile.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.GetLastError.restype = wintypes.DWORD
+    h = k.CreateFileW(path, GENERIC_READ, SHARE_ALL, None, 3, 0x80, None)
+    if h == wintypes.HANDLE(-1).value:
+        error = k.GetLastError()
+        if error in (2, 3):
+            raise FileNotFoundError(path)
+        raise OSError(error, f"CreateFileW failed: {path}")
+    try:
+        buf = (ctypes.c_char * int(max_bytes))()
+        rd = wintypes.DWORD(0)
+        if not k.ReadFile(h, buf, int(max_bytes), ctypes.byref(rd), None):
+            raise OSError(k.GetLastError(), f"ReadFile failed: {path}")
+        return bytes(buf[:rd.value])
     finally:
         k.CloseHandle(h)
 
@@ -3606,47 +3665,80 @@ def _merge_live_convs(acc, cached_convs, corp_name):
     return out
 
 
+_KEY_VALID_CACHE = {}
+_CONV_COUNT_CACHE = {}
+_WXWORK_ALL_IDS_CACHE = {"at": 0.0, "ids": []}
+
+
 def account_status(cfg):
-    """给界面顶部用：每个账号的真实企业名、key/在线状态、会话数、库大小与最后写入。"""
+    """给界面顶部用：每个账号的真实企业名、key/在线状态、会话数、库大小与最后写入。
+
+    全程文件水印缓存 + 全共享只读库头（FILE_SHARE_ALL），稳态零打开企业微信原始库、零解析 JSON，
+    彻底杜绝每 2~5 秒刷状态时与 WXWork.exe 争抢磁盘句柄。
+    """
     accounts = []
     for acc in cfg["accounts"]:
         mdb = Path(acc["data_dir"]) / "message.db"
+        mdb_stat = None
+        try:
+            mdb_stat = mdb.stat()
+        except OSError:
+            mdb_stat = None
+        key_hex = str(acc.get("key") or "")
         key_valid = False
-        if mdb.exists() and acc.get("key"):
-            try:
-                with mdb.open("rb") as fh:
-                    key_valid = quick_verify(bytes.fromhex(acc["key"]), fh.read(4096))
-            except Exception:
-                pass
+        if mdb_stat is not None and key_hex:
+            kv_key = (str(mdb), mdb_stat.st_size, mdb_stat.st_mtime_ns, key_hex)
+            cached_kv = _KEY_VALID_CACHE.get(acc["id"])
+            if cached_kv is not None and cached_kv[0] == kv_key:
+                key_valid = cached_kv[1]
+            else:
+                try:
+                    head = _read_shared_head(mdb, 4096)
+                    key_valid = quick_verify(bytes.fromhex(key_hex), head)
+                except Exception:
+                    key_valid = False
+                _KEY_VALID_CACHE[acc["id"]] = (kv_key, key_valid)
         conv_count = 0
         cf = CACHE / f"conv_{acc['id']}.json"
-        if cf.exists():
-            try:
+        try:
+            cf_stat = cf.stat()
+            cf_key = (str(cf), cf_stat.st_size, cf_stat.st_mtime_ns)
+            cached_cc = _CONV_COUNT_CACHE.get(acc["id"])
+            if cached_cc is not None and cached_cc[0] == cf_key:
+                conv_count = cached_cc[1]
+            else:
                 conv_count = len(json.loads(cf.read_text(encoding="utf-8")).get("conversations", []))
-            except Exception:
-                pass
+                _CONV_COUNT_CACHE[acc["id"]] = (cf_key, conv_count)
+        except Exception:
+            conv_count = 0
         cinfo = _resolve_account_corp_info(acc)
         accounts.append({
             "id": acc["id"], "corp_name": cinfo["corp_name"], "self_name": cinfo["self_name"],
-            "key_valid": key_valid, "online": bool(key_valid and mdb.exists()),
+            "key_valid": key_valid, "online": bool(key_valid and mdb_stat is not None),
             "conversations": conv_count,
-            "db_mb": round(mdb.stat().st_size / 1048576, 1) if mdb.exists() else 0,
-            "last_write": time.strftime("%Y-%m-%d %H:%M", time.localtime(mdb.stat().st_mtime)) if mdb.exists() else "",
+            "db_mb": round(mdb_stat.st_size / 1048576, 1) if mdb_stat is not None else 0,
+            "last_write": time.strftime("%Y-%m-%d %H:%M", time.localtime(mdb_stat.st_mtime)) if mdb_stat is not None else "",
             "data_dir": acc["data_dir"],
             "cache_dir": acc.get("cache_dir", ""),
             "source": acc.get("source", "宿主机"),
             "source_box": acc.get("source_box", ""),
             "source_root": acc.get("source_root", ""),
         })
-    all_id_set = set()
-    for item in discover_wxwork_roots(cfg):
-        try:
-            all_id_set.update(
-                p.name for p in item["root"].iterdir()
-                if p.is_dir() and (p / "Data" / "message.db").exists())
-        except OSError:
-            pass
-    all_ids = sorted(all_id_set)
+    now_mono = time.monotonic()
+    if now_mono - _WXWORK_ALL_IDS_CACHE["at"] < 30.0 and _WXWORK_ALL_IDS_CACHE["ids"]:
+        all_ids = _WXWORK_ALL_IDS_CACHE["ids"]
+    else:
+        all_id_set = set()
+        for item in discover_wxwork_roots(cfg):
+            try:
+                all_id_set.update(
+                    p.name for p in item["root"].iterdir()
+                    if p.is_dir() and (p / "Data" / "message.db").exists())
+            except OSError:
+                pass
+        all_ids = sorted(all_id_set)
+        _WXWORK_ALL_IDS_CACHE["at"] = now_mono
+        _WXWORK_ALL_IDS_CACHE["ids"] = all_ids
     unlocked = {a["id"] for a in accounts if a["key_valid"]}
     running = _is_wxwork_running()
     return {"accounts": accounts, "locked_accounts": [i for i in all_ids if i not in unlocked],
@@ -3781,12 +3873,39 @@ def preview_messages(cfg, acc, cid, limit=20):
     return {"conversation_id": cid, "count": len(messages), "messages": messages}
 
 
+_DOC_TEXT_CACHE = {}
+_DOC_TEXT_LOCK = threading.Lock()
+_DOC_TEXT_MAX = 1000
+
+
 def extract_document_text(path, limit=20000):
-    """把附件里的 docx/pdf/xlsx/txt 正文抽成纯文本，供 ALL_FOR_AI.md 就地展开。"""
+    """把附件里的 docx/pdf/xlsx/txt 正文抽成纯文本，供 ALL_FOR_AI.md 就地展开（带文件水印 LRU 缓存）。"""
+    path = Path(path)
+    cache_key = None
+    try:
+        st = path.stat()
+        cache_key = (str(path), st.st_size, st.st_mtime_ns, int(limit))
+        with _DOC_TEXT_LOCK:
+            if cache_key in _DOC_TEXT_CACHE:
+                val = _DOC_TEXT_CACHE.pop(cache_key)
+                _DOC_TEXT_CACHE[cache_key] = val
+                return val
+    except OSError:
+        cache_key = None
+
+    def _remember(val):
+        if cache_key is not None:
+            with _DOC_TEXT_LOCK:
+                _DOC_TEXT_CACHE.pop(cache_key, None)
+                _DOC_TEXT_CACHE[cache_key] = val
+                while len(_DOC_TEXT_CACHE) > _DOC_TEXT_MAX:
+                    _DOC_TEXT_CACHE.pop(next(iter(_DOC_TEXT_CACHE)))
+        return val
+
     suffix = path.suffix.lower()
     try:
         if suffix in (".txt", ".md", ".csv", ".json", ".log", ".xml", ".html", ".htm"):
-            return path.read_text(encoding="utf-8", errors="replace")[:limit]
+            return _remember(path.read_text(encoding="utf-8", errors="replace")[:limit])
         if suffix == ".docx":
             from docx import Document
             doc = Document(str(path))
@@ -3794,7 +3913,7 @@ def extract_document_text(path, limit=20000):
             for table in doc.tables[:20]:
                 for row in table.rows[:100]:
                     parts.append(" | ".join(cell.text for cell in row.cells))
-            return "\n".join(parts)[:limit]
+            return _remember("\n".join(parts)[:limit])
         if suffix in (".xlsx", ".xlsm"):
             import openpyxl
             wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
@@ -3804,16 +3923,16 @@ def extract_document_text(path, limit=20000):
                 for row in ws.iter_rows(max_row=200, values_only=True):
                     parts.append(" | ".join("" if v is None else str(v) for v in row))
             wb.close()
-            return "\n".join(parts)[:limit]
+            return _remember("\n".join(parts)[:limit])
         if suffix == ".pdf":
             try:
                 import pdfplumber
                 with pdfplumber.open(str(path)) as pdf:
-                    return "\n".join((page.extract_text() or "") for page in pdf.pages[:30])[:limit]
+                    return _remember("\n".join((page.extract_text() or "") for page in pdf.pages[:30])[:limit])
             except Exception:
                 from pypdf import PdfReader
                 reader = PdfReader(str(path))
-                return "\n".join((page.extract_text() or "") for page in reader.pages[:30])[:limit]
+                return _remember("\n".join((page.extract_text() or "") for page in reader.pages[:30])[:limit])
         if suffix == ".pptx":
             try:
                 from pptx import Presentation
@@ -3825,7 +3944,7 @@ def extract_document_text(path, limit=20000):
                 for shape in slide.shapes:
                     if getattr(shape, "has_text_frame", False):
                         parts.append(shape.text_frame.text)
-            return "\n".join(parts)[:limit]
+            return _remember("\n".join(parts)[:limit])
     except Exception as exc:
         return f"(文档解析失败: {exc})"
     return None
@@ -4161,10 +4280,16 @@ def _cache_dir_fingerprint(acc, cfg=None):
     return tuple(parts)
 
 
-def invalidate_media_caches():
-    """「刷新列表」时清 Cache 文件索引与补扫目录缓存；消息快照留作旧数据秒回 + 后台重建。"""
+def invalidate_media_caches(accounts=None):
+    """「刷新列表」时清 Cache 文件索引与补扫目录缓存；传入 accounts 时仅失效指定账号，绝不打穿其它账号热缓存。"""
     # 不再 _MSG_INDEX.clear()：清空会逼下一条 /api/messages 在 HTTP 线程里
     # 全量重解析（压测 4~8 秒超时）。Cache 指纹变化会自行触发后台重建。
+    if accounts:
+        aids = {str(a) for a in accounts if a}
+        with _CACHE_INDEX_LOCK:
+            for aid in aids:
+                _CACHE_INDEX_CACHE.pop(aid, None)
+        return
     with _CACHE_INDEX_LOCK:
         _CACHE_INDEX_CACHE.clear()
     with _EXTRA_SCAN_CACHE_LOCK:
@@ -5576,7 +5701,7 @@ def precise_export(cfg, acc, cid, name=None, ids=None, zip_mode="timestamp",
             lite_temp, lite_meta = _lite_build(
                 tmp_dir, folder, chat_lines, ai_lines, attachments, zip_path.name)
             lite_filename = f"{zip_path.stem}_AI轻量.zip"
-            lite_path = _unique_export_zip_path(export_root, lite_filename, "timestamp")
+            lite_path = _unique_export_zip_path(export_root, lite_filename, zip_mode)
 
         temp_dir_cleaned = False
         try:
@@ -8530,7 +8655,7 @@ def codex_add_scope(project_id, account, cid, *, name="", range_key="7d",
                     pass
             else:
                 raise
-        invalidate_media_caches()
+        invalidate_media_caches(accounts=sync_accounts)
 
         had_group = any(_codex_is_group(e.get("cid")) for e in old_entries)
         adding_group = _codex_is_group(cid_str)
@@ -8577,7 +8702,8 @@ def codex_add_scope(project_id, account, cid, *, name="", range_key="7d",
             "main_group": project.get("main_group"),
         })
 
-        result = build_live_folder(cfg, project)
+        # 追加会话复用 120s 补扫热缓存、不阻塞全盘扫，1~3 秒极速收敛
+        result = build_live_folder(cfg, project, allow_extra_scan=False)
         project["signature"] = codex_signature(cfg, project)
         project["conv_fingerprint"] = _codex_project_fingerprint(cfg, project)
         project["cache_fp"] = _codex_fp_str(_codex_cache_fp(cfg, project))
@@ -9322,7 +9448,7 @@ def codex_tick(background=False):
         now_mono = time.monotonic()
         now_wall = time.time()
         cache_changed_pids = set()
-        missing_only_budget = 2
+        stale_cache_budget = 1
         for project in projects:
             st = project.get("stats") or {}
             blurry = int(st.get("blurry_thumbs") or 0)
@@ -9341,17 +9467,16 @@ def codex_tick(background=False):
                 continue
             cfp = _codex_fp_str(parts)
             if cfp != project.get("cache_fp"):
-                # 活跃项目（30 分钟内有新消息且含未下载附件）与模糊缩略图同等优先，
-                # 企微里一点开文档/大图 3~6 秒自动补齐；仅陈年旧缺件限流防重导风暴。
-                recent_missing = (
-                    missing > 0
-                    and (now_wall - float(project.get("latest_msg_ts") or 0)) <= 1800
-                )
-                if blurry > 0 or recent_missing:
+                # 活跃项目（6 小时内含模糊缩略图，或 30 分钟内有新消息且含未下载附件）即时快追；
+                # 陈年老单降级为 10 分钟冷却且每轮最多 1 个，杜绝无关聊天收图引发 5~7 个大单连锁重导！
+                msg_age = now_wall - float(project.get("latest_msg_ts") or 0)
+                active_blurry = blurry > 0 and msg_age <= 6 * 3600
+                recent_missing = missing > 0 and msg_age <= 1800
+                if active_blurry or recent_missing:
                     cache_changed_pids.add(pid)
-                elif missing_only_budget > 0:
+                elif stale_cache_budget > 0:
                     cache_changed_pids.add(pid)
-                    missing_only_budget -= 1
+                    stale_cache_budget -= 1
 
         needs_sync = set()
         for aid, sig in account_sigs.items():
@@ -9486,12 +9611,11 @@ def codex_tick(background=False):
                         refreshed.append(pid)
                         new_blurry = int((live_p.get("stats") or {}).get("blurry_thumbs") or 0)
                         new_missing = int((live_p.get("stats") or {}).get("missing") or 0)
-                        is_recent_active = (
-                            time.time() - float(live_p.get("latest_msg_ts") or 0)
-                        ) <= 1800
+                        new_age = time.time() - float(live_p.get("latest_msg_ts") or 0)
+                        is_hot_blurry = new_blurry > 0 and new_age <= 6 * 3600
+                        is_recent_missing = new_missing > 0 and new_age <= 1800
                         _CODEX_CACHE_RETRY_AT[pid] = time.monotonic() + (
-                            6.0 if (new_blurry > 0 or (new_missing > 0 and is_recent_active))
-                            else 120.0)
+                            10.0 if (is_hot_blurry or is_recent_missing) else 600.0)
                     except _CodexTransientEmpty as exc:
                         _patch_codex_project(pid, {
                             "signature": {a: account_sigs[a] for a in aids},
