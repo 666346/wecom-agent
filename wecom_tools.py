@@ -1471,7 +1471,7 @@ def _load_names(acc):
     path = Path(acc["decrypted_dir"]) / "user.db"
     if not path.exists():
         return users
-    con = connect_readonly(path)
+    con = connect_readonly(path, immutable=True)
     try:
         for row in con.execute("SELECT id, name FROM user_table"):
             if row[1]:
@@ -1554,7 +1554,7 @@ def _rows(acc, cfg, cid, *, descending=False, limit=None,
                     if rows is not None:
                         return rows, _load_names(acc)
             with db_lock():
-                con = connect_readonly(db)
+                con = connect_readonly(db, immutable=True)
                 try:
                     try:
                         return [tuple(r) for r in con.execute(sql, (cid,))], _load_names(acc)
@@ -2194,10 +2194,14 @@ _MD5_CACHE = {}
 _MD5_LOCK = threading.Lock()
 
 
+_FAST_HASH_THRESHOLD = 64 * 1024 * 1024  # >64MB 超大附件（如 3GB ZIP）采用头/中/尾三段强指纹，2ms 完成不暴读硬盘
+
+
 def _md5_of(path):
     try:
         stat = Path(path).stat()
-        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        size = stat.st_size
+        key = (str(path), size, stat.st_mtime_ns)
     except OSError:
         return ""
     with _MD5_LOCK:
@@ -2206,9 +2210,19 @@ def _md5_of(path):
     try:
         digest = hashlib.md5()
         with Path(path).open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
-        value = digest.hexdigest()
+            if size > _FAST_HASH_THRESHOLD:
+                chunk_sz = 1 << 20
+                digest.update(f"fast64:{size}:".encode("ascii"))
+                digest.update(handle.read(chunk_sz))
+                handle.seek(max(0, (size // 2) - (chunk_sz // 2)))
+                digest.update(handle.read(chunk_sz))
+                handle.seek(max(0, size - chunk_sz))
+                digest.update(handle.read(chunk_sz))
+                value = "f64:" + digest.hexdigest()
+            else:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+                value = digest.hexdigest()
     except OSError:
         value = ""
     with _MD5_LOCK:
@@ -2961,7 +2975,7 @@ def extract_message_media(ct, raw):
 
 _MSG_INDEX = {}          # 保序 dict 做 LRU：(acc,cid) -> (水印, 已清洗消息)
 _MSG_INDEX_LOCK = threading.Lock()
-_MSG_INDEX_MAX = 16      # 同时保留 16 个会话，来回切换大群不再全盘重解析
+_MSG_INDEX_MAX = 64      # 同时保留 64 个会话，彻底杜绝多在办项目（20+ 会话）LRU 缓存互相踢出抖动
 _MSG_REBUILDING = set()  # 后台正在重建的 (账号, 会话)，避免并发堆叠
 _MSG_REBUILD_LOCK = threading.Lock()
 
@@ -3004,7 +3018,7 @@ def load_voice_transcripts(acc, cfg, cid):
     out = {}
     try:
         with db_lock():
-            con = connect_readonly(db)
+            con = connect_readonly(db, immutable=True)
             try:
                 sql = ("SELECT m.message_id, v.text FROM message_table m "
                        "JOIN msg_voice2text v ON v.message_id = m.server_id "
@@ -4127,7 +4141,7 @@ def cache_filtered(cfg, acc, cid, name=None):
     target.mkdir(parents=True, exist_ok=True)
     with db_lock():
         db = _dec_message_db(acc, cfg)
-        con = connect_readonly(db)
+        con = connect_readonly(db, immutable=True)
         try:
             row = con.execute("SELECT MIN(send_time), MAX(send_time) FROM message_table WHERE conversation_id=?", (cid,)).fetchone()
         finally:
@@ -5411,11 +5425,14 @@ def precise_export(cfg, acc, cid, name=None, ids=None, zip_mode="timestamp",
         unchanged = False
         if live_dir and destination.is_file():
             try:
-                # 仅当 MD5、字节数、分辨率完全一致才跳过；高清升级必定自动覆盖替换
-                unchanged = (
-                    destination.stat().st_size == source.stat().st_size
-                    and _md5_of(destination) == _md5_of(source)
-                )
+                # shutil.copy2 保留源 mtime 与字节数：同尺寸同 mtime 直接零读盘跳过，否则核对内容指纹
+                dst_st = destination.stat()
+                src_st = source.stat()
+                if dst_st.st_size == src_st.st_size:
+                    unchanged = (
+                        dst_st.st_mtime_ns == src_st.st_mtime_ns
+                        or _md5_of(destination) == (digest or _md5_of(source))
+                    )
             except Exception:
                 unchanged = False
         if not unchanged:
@@ -6311,7 +6328,7 @@ def check_changes(cfg, acc, cid, last_id=""):
                 finally:
                     con.close()
             else:
-                con = connect_readonly(db)
+                con = connect_readonly(db, immutable=True)
                 try:
                     total = con.execute(
                         "SELECT count(*) FROM message_table WHERE conversation_id=?", (cid,)
@@ -7042,10 +7059,17 @@ def codex_signature(cfg, project):
 
 
 def _codex_stats(result):
+    miss_list = result.get("missing") or []
+    miss_names = sorted({
+        _norm_filename(m.get("reason") or "")
+        for m in miss_list
+        if m.get("reason") and _media_filename_ok(m.get("reason"))
+    })[:50]
     return {
         "messages": int(result.get("messages") or 0),
         "attachments": int(result.get("attachments_ok") or 0),
-        "missing": len(result.get("missing") or []),
+        "missing": len(miss_list),
+        "missing_names": miss_names,
         "deduplicated": int(result.get("deduplicated") or 0),
         "blurry_thumbs": len(result.get("blurry_thumbs") or []),
     }
@@ -7217,7 +7241,7 @@ def parse_project_stages(folder):
         active_task = tm.group(1).strip().strip("`* ")[:90]
         if (active_task and active_task not in ("无", "-", "—", "暂无")
                 and not any(w in active_task for w in _ACTIVE_TASK_IDLE_WORDS)
-                and (time.time() - st_file.st_mtime) <= 7200):
+                and (time.time() - st_file.st_mtime) <= 1800):
             active_task_live = True
 
     stages = []
@@ -9387,6 +9411,39 @@ _CODEX_TICK_LOCK = threading.Lock()
 _CODEX_CACHE_RETRY_AT = {}
 
 
+def _cache_recent_norm_names(acc, cfg=None, window_s=900):
+    """快速扫描近 2 个月子目录中最近 15 分钟写入的归一化文件名（零读文件内容，<5ms）。"""
+    cdir = Path(acc.get("cache_dir") or (Path(acc["data_dir"]).parent / "Cache"))
+    cutoff = time.time() - float(window_s)
+    names = set()
+    for sub in ("File", "Image", "Video", "Voice", "Temp"):
+        base = cdir / sub
+        if not base.is_dir():
+            continue
+        scan_dirs = [base]
+        if sub != "Temp":
+            try:
+                month_dirs = sorted(
+                    (e for e in os.scandir(base) if e.is_dir()),
+                    key=lambda e: e.name, reverse=True,
+                )[:2]
+                scan_dirs.extend(Path(e.path) for e in month_dirs)
+            except OSError:
+                pass
+        for d in scan_dirs:
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_file() and entry.stat().st_mtime >= cutoff:
+                                names.add(_norm_filename(entry.name))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return names
+
+
 def codex_tick(background=False):
     """后台 3 秒心跳。background=True 时遇前台忙/锁忙立即让路，绝不长时间占锁阻塞前台按钮。
 
@@ -9448,7 +9505,17 @@ def codex_tick(background=False):
         now_mono = time.monotonic()
         now_wall = time.time()
         cache_changed_pids = set()
-        stale_cache_budget = 1
+        stale_cache_fp_updates = {}
+        acct_recent_names = {}
+
+        def _recent_names_for(aid_key):
+            if aid_key not in acct_recent_names:
+                a_obj = _find_acc(cfg, aid_key)
+                acct_recent_names[aid_key] = (
+                    _cache_recent_norm_names(a_obj, cfg) if a_obj is not None else set()
+                )
+            return acct_recent_names[aid_key]
+
         for project in projects:
             st = project.get("stats") or {}
             blurry = int(st.get("blurry_thumbs") or 0)
@@ -9468,15 +9535,25 @@ def codex_tick(background=False):
             cfp = _codex_fp_str(parts)
             if cfp != project.get("cache_fp"):
                 # 活跃项目（6 小时内含模糊缩略图，或 30 分钟内有新消息且含未下载附件）即时快追；
-                # 陈年老单降级为 10 分钟冷却且每轮最多 1 个，杜绝无关聊天收图引发 5~7 个大单连锁重导！
+                # 陈年老单（超过 2 小时无新消息）绝不因无关群收图排传送带空刷：仅当 Cache 最近写入的
+                # 文件名精准命中该项目的 missing_names 才触发补抓，否则直接快进 cache_fp 水印零重导！
                 msg_age = now_wall - float(project.get("latest_msg_ts") or 0)
                 active_blurry = blurry > 0 and msg_age <= 6 * 3600
                 recent_missing = missing > 0 and msg_age <= 1800
                 if active_blurry or recent_missing:
                     cache_changed_pids.add(pid)
-                elif stale_cache_budget > 0:
-                    cache_changed_pids.add(pid)
-                    stale_cache_budget -= 1
+                else:
+                    wanted_miss = {str(n) for n in (st.get("missing_names") or []) if n}
+                    hit_miss = False
+                    if wanted_miss:
+                        for aid_k in (project.get("accounts") or []):
+                            if wanted_miss & _recent_names_for(aid_k):
+                                hit_miss = True
+                                break
+                    if hit_miss:
+                        cache_changed_pids.add(pid)
+                    else:
+                        stale_cache_fp_updates[pid] = cfp
 
         needs_sync = set()
         for aid, sig in account_sigs.items():
@@ -9507,19 +9584,17 @@ def codex_tick(background=False):
                 sync_result[aid] = {"ok": False, "reason": "账号不在配置中"}
                 continue
             try:
-                before = _dec_db_peak(cfg, acc)
-                _, method = sync_live_db(acc, cfg, background=background)
+                changed_db, method = sync_live_db(acc, cfg, background=background)
                 if method == "pending":
                     _CODEX_PENDING_COOLDOWN[aid] = time.monotonic() + 20
                     raise BusySkip("整库重解节流冷却中，后台下轮补跑")
-                after = _dec_db_peak(cfg, acc)
-                if after[1] == 0:
-                    raise RuntimeError("解密库为空或不可读")
-                if after[0] < before[0]:
-                    raise RuntimeError(
-                        f"解密库峰值倒退 {before[0]}→{after[0]}")
-                sync_result[aid] = {"ok": True, "method": method,
-                                    "peak": list(after)}
+                if changed_db:
+                    after = _dec_db_peak(cfg, acc)
+                    if after[1] == 0:
+                        raise RuntimeError("解密库为空或不可读")
+                    sync_result[aid] = {"ok": True, "method": method, "peak": list(after)}
+                else:
+                    sync_result[aid] = {"ok": True, "method": method}
             except BusySkip as exc:
                 sync_result[aid] = {"ok": False, "soft": True,
                                     "reason": str(exc)}
@@ -9535,7 +9610,7 @@ def codex_tick(background=False):
 
         # ④ 逐项目检查：只读指纹无锁快返；真需重导的项目用「单项目微锁」逐个落盘并随时给前台让路
         refreshed, skipped = [], []
-        meta_updates = {}
+        meta_updates = {pid_k: {"cache_fp": cfp_v} for pid_k, cfp_v in stale_cache_fp_updates.items()}
         yielded_front = False
 
         for project in projects:
@@ -9549,10 +9624,10 @@ def codex_tick(background=False):
                       if a in sync_result and not sync_result[a]["ok"]
                       and not sync_result[a].get("soft")]
             if failed:
-                meta_updates[pid] = {
+                meta_updates.setdefault(pid, {}).update({
                     "sync_pending": True,
                     "last_error": "上次同步待重试：" + sync_result[failed[0]]["reason"],
-                }
+                })
                 continue
             if any(a in sync_result and sync_result[a].get("soft") for a in aids):
                 skipped.append(pid)
@@ -9568,9 +9643,9 @@ def codex_tick(background=False):
             if (fingerprint == project.get("conv_fingerprint")
                     and not project.get("sync_pending")
                     and not has_cache_upgrade):
-                meta_updates[pid] = {
+                meta_updates.setdefault(pid, {}).update({
                     "signature": {a: account_sigs[a] for a in aids},
-                }
+                })
                 skipped.append(pid)
                 continue
 

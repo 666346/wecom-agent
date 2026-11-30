@@ -837,13 +837,49 @@ def main():
     log(f"[sandbox] sitecustomize_loaded={_sb['shim_loaded']} "
         f"restored_delete_primitives={_sb['restored']} "
         f"ignore_environment={bool(sys.flags.ignore_environment)}")
-    # 启动时补一次派生库索引：30 万行消息表没有会话索引会全表扫 1~80 秒
+    # 启动自动清扫：清理超过 2 小时的孤儿导出临时目录 + 解密库残留 SQLite 侧车，防硬盘堆积与热日志隐患
     try:
         _cfg_boot = T.load_config()
+        _tmp_root = RUNTIME / "tmp_export"
+        _freed_bytes, _removed_dirs = 0, 0
+        if _tmp_root.is_dir():
+            _cutoff = time.time() - 7200
+            for _child in list(_tmp_root.iterdir()):
+                try:
+                    if _child.stat().st_mtime < _cutoff:
+                        if _child.is_dir():
+                            _freed_bytes += sum(
+                                f.stat().st_size for f in _child.rglob("*") if f.is_file()
+                            )
+                            shutil.rmtree(_child, ignore_errors=True)
+                        else:
+                            _freed_bytes += _child.stat().st_size
+                            _child.unlink(missing_ok=True)
+                        _removed_dirs += 1
+                except OSError:
+                    pass
+        _sidecars_cleaned = 0
+        for _acc in _cfg_boot.get("accounts") or []:
+            _dd = Path(_acc.get("decrypted_dir") or "")
+            if not _dd.is_dir():
+                continue
+            for _dbn in ("message.db", "session.db", "user.db", "message_idx.db"):
+                _dbp = _dd / _dbn
+                for _suf in ("-journal", "-wal", "-shm"):
+                    _sp = Path(str(_dbp) + _suf)
+                    if _sp.exists():
+                        try:
+                            _sp.unlink(missing_ok=True)
+                            _sidecars_cleaned += 1
+                        except OSError:
+                            pass
+        if _removed_dirs or _sidecars_cleaned:
+            log(f"[cleanup] 启动清扫完成：移除 {_removed_dirs} 个孤儿临时导出目录"
+                f"（释放 {_freed_bytes / 1048576:.1f} MB），清理 {_sidecars_cleaned} 个解密库旧侧车")
         for _acc in _cfg_boot.get("accounts") or []:
             T._ensure_message_index(_acc, _cfg_boot)
     except Exception as exc:
-        log(f"[db] 消息表索引预热失败（不影响启动）：{exc}")
+        log(f"[db] 启动清扫或消息表索引预热失败（不影响启动）：{exc}")
     # 启动时同步预热 7 个正式项目会话的消息快照（约 12 秒），
     # 服务开始监听后首次打开/复测就是完整数据，不再出现 pending 空窗。
     try:
