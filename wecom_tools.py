@@ -3889,17 +3889,104 @@ def preview_messages(cfg, acc, cid, limit=20):
 
 _DOC_TEXT_CACHE = {}
 _DOC_TEXT_LOCK = threading.Lock()
-_DOC_TEXT_MAX = 1000
+_DOC_TEXT_MAX = 600
+_DOC_TEXT_LOADED = False
+_DOC_TEXT_CACHE_FILE = CACHE / "doc_text_cache.json"
+_PDF_TIMEOUT_SECONDS = 4.0
+
+_PDF_WORKER_CODE = r"""
+import sys
+path = sys.argv[1]
+limit = int(sys.argv[2])
+max_pages = int(sys.argv[3])
+allow_plumber = sys.argv[4] == "1"
+text = ""
+try:
+    import fitz
+    with fitz.open(path) as doc:
+        text = "\n".join(doc[i].get_text("text") or "" for i in range(min(max_pages, len(doc))))[:limit]
+except Exception:
+    text = ""
+if not text.strip():
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(path)
+        text = "\n".join((p.extract_text() or "") for p in reader.pages[:max_pages])[:limit]
+    except Exception:
+        text = ""
+if not text.strip() and allow_plumber:
+    try:
+        import pdfplumber
+        with pdfplumber.open(path) as pdf:
+            text = "\n".join((p.extract_text() or "") for p in pdf.pages[:min(max_pages, 15)])[:limit]
+    except Exception:
+        pass
+sys.stdout.write(text[:limit])
+"""
+
+
+def _load_doc_text_disk_cache():
+    global _DOC_TEXT_LOADED
+    if _DOC_TEXT_LOADED:
+        return
+    _DOC_TEXT_LOADED = True
+    try:
+        if _DOC_TEXT_CACHE_FILE.is_file():
+            raw = json.loads(_DOC_TEXT_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in list(raw.items())[-_DOC_TEXT_MAX:]:
+                    if isinstance(k, str) and isinstance(v, str):
+                        _DOC_TEXT_CACHE[k] = v
+    except (OSError, ValueError):
+        pass
+
+
+def _save_doc_text_disk_cache(snapshot):
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(_DOC_TEXT_CACHE_FILE, json.dumps(snapshot, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _extract_pdf_isolated(path, file_size, limit=20000):
+    """在带 4 秒硬超时的隔离无窗子进程中抽取 PDF 文本。
+
+    彻底根治 AutoCAD 矢量图纸 PDF（几十万条矢量路径）或超大产品画册导致 pdfplumber/pypdf
+    在主进程里卡死 7~11 分钟并暴吃内存拖垮企业微信的致命 Bug；子进程退出后内存 100% 归还系统。
+    """
+    py_exe = Path(sys.prefix) / "Scripts" / "python.exe"
+    if not py_exe.is_file():
+        py_exe = Path(sys.executable)
+    max_pages = 10 if file_size > 20 * 1024 * 1024 else 30
+    allow_plumber = "1" if file_size <= 5 * 1024 * 1024 else "0"
+    try:
+        proc = subprocess.run(
+            [str(py_exe), "-X", "utf8", "-c", _PDF_WORKER_CODE,
+             str(path), str(int(limit)), str(max_pages), allow_plumber],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_PDF_TIMEOUT_SECONDS, creationflags=_WIN_NO_WINDOW,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "")[:limit]
+        return "(PDF 文本抽取失败，原 PDF 已保留在目录中供直接查看)"
+    except subprocess.TimeoutExpired:
+        return "(PDF 为复杂 CAD 矢量图纸或超大画册，文本抽取超 4 秒已自动跳过防卡顿；原 PDF 已保留在目录中供直接查看)"
+    except Exception as exc:
+        return f"(PDF 解析失败: {exc})"
 
 
 def extract_document_text(path, limit=20000):
-    """把附件里的 docx/pdf/xlsx/txt 正文抽成纯文本，供 ALL_FOR_AI.md 就地展开（带文件水印 LRU 缓存）。"""
+    """把附件里的 docx/pdf/xlsx/txt 正文抽成纯文本，供 ALL_FOR_AI.md 就地展开（带持久化文件水印缓存 + PDF 4s 硬超时）。"""
     path = Path(path)
     cache_key = None
+    file_size = 0
     try:
         st = path.stat()
-        cache_key = (str(path), st.st_size, st.st_mtime_ns, int(limit))
+        file_size = st.st_size
+        cache_key = f"{path}|{file_size}|{st.st_mtime_ns}|{int(limit)}"
         with _DOC_TEXT_LOCK:
+            _load_doc_text_disk_cache()
             if cache_key in _DOC_TEXT_CACHE:
                 val = _DOC_TEXT_CACHE.pop(cache_key)
                 _DOC_TEXT_CACHE[cache_key] = val
@@ -3907,13 +3994,18 @@ def extract_document_text(path, limit=20000):
     except OSError:
         cache_key = None
 
-    def _remember(val):
+    def _remember(val, persist=False):
         if cache_key is not None:
+            snap = None
             with _DOC_TEXT_LOCK:
                 _DOC_TEXT_CACHE.pop(cache_key, None)
                 _DOC_TEXT_CACHE[cache_key] = val
                 while len(_DOC_TEXT_CACHE) > _DOC_TEXT_MAX:
                     _DOC_TEXT_CACHE.pop(next(iter(_DOC_TEXT_CACHE)))
+                if persist:
+                    snap = dict(_DOC_TEXT_CACHE)
+            if snap is not None:
+                _save_doc_text_disk_cache(snap)
         return val
 
     suffix = path.suffix.lower()
@@ -3927,7 +4019,7 @@ def extract_document_text(path, limit=20000):
             for table in doc.tables[:20]:
                 for row in table.rows[:100]:
                     parts.append(" | ".join(cell.text for cell in row.cells))
-            return _remember("\n".join(parts)[:limit])
+            return _remember("\n".join(parts)[:limit], persist=True)
         if suffix in (".xlsx", ".xlsm"):
             import openpyxl
             wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
@@ -3937,16 +4029,9 @@ def extract_document_text(path, limit=20000):
                 for row in ws.iter_rows(max_row=200, values_only=True):
                     parts.append(" | ".join("" if v is None else str(v) for v in row))
             wb.close()
-            return _remember("\n".join(parts)[:limit])
+            return _remember("\n".join(parts)[:limit], persist=True)
         if suffix == ".pdf":
-            try:
-                import pdfplumber
-                with pdfplumber.open(str(path)) as pdf:
-                    return _remember("\n".join((page.extract_text() or "") for page in pdf.pages[:30])[:limit])
-            except Exception:
-                from pypdf import PdfReader
-                reader = PdfReader(str(path))
-                return _remember("\n".join((page.extract_text() or "") for page in reader.pages[:30])[:limit])
+            return _remember(_extract_pdf_isolated(path, file_size, limit=limit), persist=True)
         if suffix == ".pptx":
             try:
                 from pptx import Presentation
@@ -3958,7 +4043,7 @@ def extract_document_text(path, limit=20000):
                 for shape in slide.shapes:
                     if getattr(shape, "has_text_frame", False):
                         parts.append(shape.text_frame.text)
-            return _remember("\n".join(parts)[:limit])
+            return _remember("\n".join(parts)[:limit], persist=True)
     except Exception as exc:
         return f"(文档解析失败: {exc})"
     return None
@@ -6182,6 +6267,19 @@ def sync_live_db(acc, cfg, background=False):
             and previous.get("wal") == list(sig["wal"])):
         return False, "unchanged"
 
+    wal_stamp = _wal_commit_stamp(acc)
+    if (db_healthy
+            and previous.get("main") == list(sig["main"])
+            and previous.get("wal_stamp") == list(wal_stamp)):
+        # 企微仅 touch 了 WAL mtime 或写入未提交帧，实际已提交事务零变化 → 直接跳过补丁与 quick_check
+        previous["wal"] = list(sig["wal"])
+        previous["synced_at"] = time.time()
+        try:
+            _atomic_write_text(state_path, json.dumps(previous, ensure_ascii=False))
+        except OSError:
+            pass
+        return False, "unchanged"
+
     generation, commit_size, pages = _wal_committed(acc)
     same_main_for_new_wal = (
         not previous.get("generation")
@@ -6258,6 +6356,12 @@ def sync_live_db(acc, cfg, background=False):
                 finally:
                     connection.close()
                 _mark_dec_updated(acc)
+                try:
+                    _st_dec = dec.stat()
+                    with _DEC_META_LOCK:
+                        _DEC_HEALTH_CACHE[(str(dec), _st_dec.st_size, _st_dec.st_mtime_ns)] = True
+                except OSError:
+                    pass
                 _ensure_message_index(acc, cfg, allow_repair=False)
             except Exception:
                 # 逐页回滚，绝不让一次失败的补丁破坏已解密的库
@@ -6285,11 +6389,13 @@ def sync_live_db(acc, cfg, background=False):
             sig = live_signature(acc)
             _full_decrypt_message_db(acc, cfg, background=background)
             generation, commit_size, _ = _wal_committed(acc)
+            wal_stamp = _wal_commit_stamp(acc)
             method = "full"
         # 不清 _MSG_INDEX：版本号/水印变化触发「旧快照先回 + 后台重建」，HTTP 不陪跑。
 
     pages_now = commit_size or (dec.stat().st_size // PAGE_SZ if dec.exists() else 0)
     state = {"main": list(sig["main"]), "wal": list(sig["wal"]),
+             "wal_stamp": list(wal_stamp),
              "main_size": sig["main"][0], "generation": generation or "",
              "pages": pages_now, "synced_at": time.time()}
     try:

@@ -1,6 +1,6 @@
 # WeCom AI 工作台（WeCom Agent Workbench）
 
-[![Release](https://img.shields.io/badge/Release-v2.4.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.4.0)
+[![Release](https://img.shields.io/badge/Release-v2.4.1-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.4.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
@@ -43,7 +43,11 @@
 
 ## 版本更新记录
 
-### v2.4.0（当前最新）
+### v2.4.1（当前最新 · 稳定性热修复）
+- **修复** PDF 文本抽取移入带 4 秒硬超时的隔离子进程 + 持久化磁盘缓存（doc_text_cache.json），彻底根治 AutoCAD 矢量图纸 PDF 卡死主进程 7~11 分钟并暴吃内存的致命 Bug。
+- **优化** sync_live_db 增加 wal_stamp 真实提交戳去重并在 quick_check 通过后回填健康缓存，稳态读盘再降 21 倍（15 秒仅 ~1.4 MB）；watchdog 自动区分系统睡眠唤醒日志。
+
+### v2.4.0（9c7c219）
 - **升级** 高情商真人话术与「客户潜台词穿透」引擎：两大一键口令新增潜台词穿透 3 问、老板/客户信息分层（禁背页码型号报菜名）、独立纯文本代码块 + 空行短气泡（彻底根治 Markdown 吞换行粘连）、客户语气镜像匹配、禁自贬、阿拉伯数字规范及 3 组高频场景正反例。
 - **优化** 消息索引 LRU 缓存 `_MSG_INDEX_MAX` 由 `16` 扩容至 `64`，彻底消除多在办项目缓存互相踢出抖动；`>64 MB` 超大附件改用三段快速内容指纹（3 GB 附件从 15s 降至 `<10ms`）+ 活目录同尺寸同 mtime 零读盘跳过。
 - **优化** `codex_tick` 新增项目级 `missing_names` 精准匹配触发，终结陈旧项目因无关群收图产生的传送带式连锁空刷；实测稳态 CPU 降至 `~2%`、读盘降至 `~1 MB/15s`、写盘 `0 MB/15s`。

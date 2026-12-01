@@ -765,7 +765,11 @@ def codex_worker():
         while True:
             time.sleep(15)
             gap = time.time() - T._CODEX_LAST_TICK["at"]
-            if gap > 60:
+            if gap > 600:
+                log(f"[codex][watchdog] 检测到系统睡眠唤醒（间隔 {gap:.0f}s），已自动重置心跳计时")
+                T._CODEX_PENDING_COOLDOWN.clear()
+                T._CODEX_LAST_TICK["at"] = time.time()
+            elif gap > 60:
                 log(f"[codex][watchdog] 心跳停滞 {gap:.0f}s，清冷却并记录告警")
                 T._CODEX_PENDING_COOLDOWN.clear()
                 T._CODEX_LAST_TICK["at"] = time.time()
