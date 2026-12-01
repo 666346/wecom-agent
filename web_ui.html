@@ -2256,7 +2256,7 @@ async function loadAll(){
   }catch(e){ setMsg('加载失败：'+e.message, true); }
 }
 
-// 静默每 8 秒拉取一次轻量会话快照，企微刚冒出的新私聊/新群无需手动点「刷新列表」即可自动出现
+// 静默每 12 秒拉取一次轻量会话快照（页面切后台自动暂停，切回前台立刻补刷）
 async function pollConversationsSilent(){
   try{
     const cvUrl=S.corpFilter?('/api/conversations?account='+encodeURIComponent(S.corpFilter)):'/api/conversations';
@@ -2264,7 +2264,7 @@ async function pollConversationsSilent(){
     if(cv && Array.isArray(cv.conversations)) mergeConversationsState(cv, {allowEmpty:false});
   }catch(e){}
 }
-setInterval(()=>guarded('convs', pollConversationsSilent), 8000);
+setInterval(()=>guarded('convs', pollConversationsSilent), 12000);
 
 // 搜索即联动：300ms 防抖后自动高亮并选中第一条「会话名命中」的结果（仅成员命中的大群绝不抢选）
 function onSearchInput(){
@@ -2372,12 +2372,20 @@ $('#btnTransferHere').addEventListener('click', async ()=>{
     await codexStatus();
   }catch(e){ setMsg(e.message||String(e),true); }
 });
-// 高频轮询防堆积锁：上一轮没结束绝不发下一轮，避免服务稍忙时浏览器堆叠几十个请求
-const inflight={codex:false,logs:false,changes:false};
-function guarded(key, fn){
+// 高频轮询防堆积锁 + 后台隐藏自动休眠：页面切走/最小化时 0 轮询，切回前台立刻补刷
+const inflight={convs:false,codex:false,logs:false,changes:false};
+function guarded(key, fn, opts={}){
+  if(document.hidden && !opts.allowHidden) return;
   if(inflight[key]) return;
   inflight[key]=true;
   Promise.resolve().then(fn).catch(()=>{}).finally(()=>{ inflight[key]=false; });
+}
+async function pollLogsOnce(){
+  try{
+    const r=await api('/api/logs?n=80');
+    const el=$('#logs');
+    if(el){ el.textContent=(r.lines||[]).join('\n')||'暂无日志'; el.scrollTop=el.scrollHeight; }
+  }catch(e){}
 }
 // 轻量异步任务等待：HTTP 入口只拿 task_id，耗时工作全在后台线程
 async function waitTask(id, ms=30000, onProgress=null){
@@ -2391,8 +2399,8 @@ async function waitTask(id, ms=30000, onProgress=null){
   }
   throw new Error('后台任务超时，已停止等待（任务仍在后台继续）');
 }
-// 界面卡片每 5 秒静默刷新（真正的增量同步在后端独立线程里）
-setInterval(()=>guarded('codex', ()=>codexStatus()), 5000);
+// 界面卡片每 6 秒静默刷新（真正的增量同步在后端独立线程里；页面隐藏自动暂停）
+setInterval(()=>guarded('codex', ()=>codexStatus()), 6000);
 codexStatus().catch(()=>{});
 $('#btnOpen').addEventListener('click', openFullFolder);
 $('#btnDownload').addEventListener('click', downloadFullZip);
@@ -2435,12 +2443,25 @@ $('#msgList').addEventListener('click', e=>{
   syncChecks(); updateSelStat();
   setMsg('已从第 '+(idx+1)+' 条选到最后，共 '+S.selIds.size+' 条（前面旧单子已跳过）');
 });
+// 仅在「设置与日志」页激活时每 5 秒刷新后台日志，避免切在工作台时白跑日志请求
 setInterval(()=>guarded('logs', async ()=>{
-  try{ const r=await api('/api/logs?n=80'); const el=$('#logs'); el.textContent=(r.lines||[]).join('\n')||'暂无日志'; el.scrollTop=el.scrollHeight; }catch(e){}
-}), 3000);
-// 右侧聊天记录实时自动同步：每 8 秒静默检查 message.db / WAL 新写入
-setInterval(()=>guarded('changes', pollChanges), 8000);
-setTimeout(pollChanges, 2500);
+  const panel=document.querySelector('.tabpanel[data-tab="settings"]');
+  if(panel && !panel.classList.contains('active')) return;
+  await pollLogsOnce();
+}), 5000);
+pollLogsOnce().catch(()=>{});
+// 右侧聊天记录实时自动同步：每 10 秒非阻塞检查 message.db / WAL 新写入（页面隐藏暂停）
+setInterval(()=>guarded('changes', pollChanges), 10000);
+setTimeout(()=>guarded('changes', pollChanges), 2500);
+if(typeof document!=='undefined' && typeof document.addEventListener==='function'){
+  document.addEventListener('visibilitychange', ()=>{
+    if(!document.hidden){
+      guarded('codex', ()=>codexStatus());
+      guarded('convs', pollConversationsSilent);
+      if(S.selected) guarded('changes', pollChanges);
+    }
+  });
+}
 $('#btnExtraAdd').addEventListener('click', async ()=>{
   const v=$('#extraDirInput').value.trim();
   if(!v){ setMsg('请先粘贴目录完整路径',true); return; }
@@ -2458,6 +2479,7 @@ $('#extraDirInput').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#btn
 function switchTab(name){
   $$('.tabpanel').forEach(p=>p.classList.toggle('active', p.dataset.tab===name));
   $$('.tabs .tab').forEach(b=>b.classList.toggle('on', b.dataset.tab===name));
+  if(name==='settings') guarded('logs', pollLogsOnce);
 }
 $$('.tabs .tab').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
 

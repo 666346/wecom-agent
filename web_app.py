@@ -248,35 +248,43 @@ def task_refresh(emit, account=""):
 
 _BG_WAL_LOCK = threading.Lock()
 _BG_WAL_LAST = {}
+_BG_WAL_INFLIGHT = set()
 
 
 def _trigger_bg_wal_sync(cfg, account_id):
-    """所选企业原库 WAL 变化时，在后台非阻塞同步 message.db 与 session.db/user.db，让新群/改名秒现身。"""
+    """所选企业原库 WAL 变化时，在后台单飞非阻塞同步 message.db 与 session.db/user.db，绝不堆叠线程。"""
     aid = str(account_id or "").strip()
     if not aid:
         return
     now = time.monotonic()
     with _BG_WAL_LOCK:
-        if now - _BG_WAL_LAST.get(aid, 0.0) < 6.0:
+        if aid in _BG_WAL_INFLIGHT or now - _BG_WAL_LAST.get(aid, 0.0) < 15.0:
             return
         _BG_WAL_LAST[aid] = now
+        _BG_WAL_INFLIGHT.add(aid)
     acc = next((a for a in (cfg.get("accounts") or []) if str(a.get("id")) == aid), None)
     if acc is None:
+        with _BG_WAL_LOCK:
+            _BG_WAL_INFLIGHT.discard(aid)
         return
 
     def _run():
         try:
-            if T.front_is_busy():
-                return
-            T.sync_live_db(acc, cfg, background=True)
-        except Exception:
-            pass
-        try:
-            if T.front_is_busy():
-                return
-            T.sync_aux_dbs(acc, cfg, background=True)
-        except Exception:
-            pass
+            try:
+                if T.front_is_busy():
+                    return
+                T.sync_live_db(acc, cfg, background=True)
+            except Exception:
+                pass
+            try:
+                if T.front_is_busy():
+                    return
+                T.sync_aux_dbs(acc, cfg, background=True)
+            except Exception:
+                pass
+        finally:
+            with _BG_WAL_LOCK:
+                _BG_WAL_INFLIGHT.discard(aid)
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -758,8 +766,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def codex_worker():
-    """3 秒心跳：后台非阻塞让路 + 独立 watchdog 自检，异常绝不静默假死。"""
-    log(f"[codex] 实时在办目录监控已启动（{T.CODEX_INTERVAL_SECONDS}s 水印检查）")
+    """自适应心跳（活跃 3s / 静止退避 8s）：非阻塞让路 + 独立 watchdog 堆栈自检，绝不静默假死。"""
+    log(f"[codex] 实时在办目录监控已启动（活跃 {T.CODEX_INTERVAL_SECONDS}s / 静止 8s 自适应水印检查）")
+    worker_tid = threading.get_ident()
+
+    def _worker_stack_summary():
+        try:
+            frame = sys._current_frames().get(worker_tid)
+            if frame is None:
+                return ""
+            stack = traceback.extract_stack(frame)
+            tail = [f"{Path(s.filename).name}:{s.lineno}({s.name})" for s in stack[-5:]]
+            return " -> ".join(tail)
+        except Exception:
+            return ""
 
     def watchdog():
         while True:
@@ -770,28 +790,41 @@ def codex_worker():
                 T._CODEX_PENDING_COOLDOWN.clear()
                 T._CODEX_LAST_TICK["at"] = time.time()
             elif gap > 60:
-                log(f"[codex][watchdog] 心跳停滞 {gap:.0f}s，清冷却并记录告警")
+                where = _worker_stack_summary()
+                log(f"[codex][watchdog] 心跳停滞 {gap:.0f}s，清冷却并记录告警"
+                    + (f" | stack: {where}" if where else ""))
                 T._CODEX_PENDING_COOLDOWN.clear()
                 T._CODEX_LAST_TICK["at"] = time.time()
 
     threading.Thread(target=watchdog, daemon=True).start()
     _last_skip_msg = ""
     _last_skip_at = 0.0
+    _idle_streak = 0
     while True:
+        had_activity = False
         try:
             outcome = T.codex_tick(background=True)
             if outcome.get("refreshed"):
+                had_activity = True
                 log(f"[codex] 增量刷新 {len(outcome['refreshed'])} 个项目"
                     f"，精准跳过 {len(outcome.get('skipped') or [])} 个")
                 _last_skip_msg = ""
             elif outcome.get("skipped_reason"):
+                had_activity = True
                 reason = str(outcome["skipped_reason"])
                 now_m = time.monotonic()
                 if reason != _last_skip_msg or now_m - _last_skip_at >= 30.0:
                     log(f"[codex] {reason}")
                     _last_skip_msg = reason
                     _last_skip_at = now_m
+            elif any(
+                v.get("method") not in (None, "unchanged")
+                for v in (outcome.get("accounts") or {}).values()
+                if isinstance(v, dict)
+            ):
+                had_activity = True
         except T.BusySkip as exc:
+            had_activity = True
             reason = str(exc)
             now_m = time.monotonic()
             if reason != _last_skip_msg or now_m - _last_skip_at >= 30.0:
@@ -799,9 +832,16 @@ def codex_worker():
                 _last_skip_msg = reason
                 _last_skip_at = now_m
         except Exception as exc:
+            had_activity = True
             log(f"[codex] tick 异常：{type(exc).__name__}: {exc}")
             T._CODEX_PENDING_COOLDOWN.clear()
-        time.sleep(T.CODEX_INTERVAL_SECONDS)
+        if had_activity:
+            _idle_streak = 0
+            sleep_s = T.CODEX_INTERVAL_SECONDS
+        else:
+            _idle_streak += 1
+            sleep_s = 8 if _idle_streak >= 5 else T.CODEX_INTERVAL_SECONDS
+        time.sleep(sleep_s)
 
 
 def main():

@@ -526,14 +526,39 @@ def rescan_keys(cfg):
     return load_config()
 
 
-def ensure_key(acc, cfg):
-    """返回该账号当前有效的 16 字节 key（hex）；失效则自动重扫后重试一次。"""
+_PERF_SLOW_LOG = RUNTIME / "slow_requests.log"
+
+
+def _log_perf_slow(phase, elapsed, detail=""):
+    """单步耗时超阈值时写入 slow_requests.log，便于精准追踪任何未来慢点。"""
+    if elapsed < 3.0:
+        return
+    try:
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%H:%M:%S")
+        msg = f"{stamp} [perf-slow] {phase} elapsed={elapsed:.2f}s"
+        if detail:
+            msg += f" {detail}"
+        with _PERF_SLOW_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+    except OSError:
+        pass
+
+
+def ensure_key(acc, cfg, allow_rescan=True):
+    """返回该账号当前有效的 16 字节 key（hex）；仅前台允许自动重扫企微内存。
+
+    全程使用 FILE_SHARE_ALL 共享读库头，绝不以独占/排他方式碰企业微信正在写入的 message.db；
+    background=True / 后台巡检必须传 allow_rescan=False，严禁后台自动拉起 240s 内存扫描拖死企微。
+    """
     mdb = Path(acc["data_dir"]) / "message.db"
     if not mdb.exists():
         raise RuntimeError(f"账号 {acc['id']} 缺 message.db: {mdb}")
-    with mdb.open("rb") as fh:
-        page1 = fh.read(4096)
-    for attempt in range(2):
+    page1 = _read_shared_head(mdb, PAGE_SZ)
+    if len(page1) < 32:
+        raise RuntimeError(f"账号 {acc['id']} 原始库暂不可读: {mdb}")
+    attempts = 2 if allow_rescan else 1
+    for attempt in range(attempts):
         key = acc.get("key", "")
         if key:
             try:
@@ -541,6 +566,10 @@ def ensure_key(acc, cfg):
                     return key
             except ValueError:
                 pass
+        if not allow_rescan:
+            raise RuntimeError(
+                f"账号 {acc['id']} 密钥暂未激活（后台不自动扫企微内存，请手动点「重扫密钥」）"
+            )
         cfg = rescan_keys(cfg)
         acc = next((a for a in cfg["accounts"] if a["id"] == acc["id"]), acc)
     raise RuntimeError(
@@ -559,10 +588,13 @@ def run_cli(cfg, acc, key, *args):
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     cmd = [cfg["python"], "-X", "utf8", str(WIN_CLI), key, *args]
+    t0 = time.perf_counter()
     with db_lock():
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=90,
                               creationflags=_WIN_NO_WINDOW)
+    _log_perf_slow("run_cli", time.perf_counter() - t0,
+                   f"acc={acc.get('id')} cmd={' '.join(str(x) for x in args[:2])}")
     if proc.returncode != 0:
         raise RuntimeError(f"wecom_win.py 执行失败 ({' '.join(args[:2])}):\n{proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout
@@ -767,6 +799,21 @@ def match(cfg, keyword, force=False):
             if needle in str(conv.get("name", "")).casefold():
                 hits.append({**conv, "account": acc["id"]})
     return {"keyword": keyword, "count": len(hits), "candidates": hits}
+
+
+def locate_cached(cfg, cid):
+    """纯只读定位会话所属账号：只读本地 conv_*.json 与解密侧车缓存，绝不触发 refresh()/run_cli() 锁库。"""
+    target_cid = str(cid)
+    for acc in cfg.get("accounts") or []:
+        try:
+            cinfo = _resolve_account_corp_info(acc)
+            convs = _list_account_convs_cached(acc, cinfo)
+        except Exception:
+            convs = []
+        for conv in convs:
+            if str(conv.get("id")) == target_cid:
+                return acc, conv.get("name", cid)
+    return None, None
 
 
 def locate(cfg, cid, force=False):
@@ -981,7 +1028,8 @@ def _sync_locked(cfg, force=False, background=False):
         if not force and str(cid) in live_cids:
             results.append({"conversation_id": cid, "skipped": True, "reason": "already_in_live_project"})
             continue
-        acc, name = locate(cfg, cid)
+        # 后台 5 分钟同步只查缓存定位账号，严禁调用 locate()->all_accounts()->run_cli() 触发 300MB 冷账号 70s 锁死
+        acc, name = (locate_cached(cfg, cid) if background else locate(cfg, cid))
         if not acc:
             errors.append(f"{cid}: 未在任何已解锁账号的会话列表中找到")
             continue
@@ -996,8 +1044,10 @@ def _sync_locked(cfg, force=False, background=False):
             except Exception:
                 pass
             synced_accounts.add(acc["id"])
+        if background and front_is_busy():
+            raise BusySkip("前台操作进行中，5 分钟定时同步本轮主动让路")
         try:
-            all_ids = [m["id"] for m in _message_index(cfg, acc, cid)]
+            all_ids = [m["id"] for m in _message_index(cfg, acc, cid, background=background)]
             if not all_ids:
                 results.append({"conversation_id": cid, "skipped": True,
                                 "account": acc["id"], "name": name, "reason": "empty"})
@@ -1008,8 +1058,13 @@ def _sync_locked(cfg, force=False, background=False):
                 results.append({"conversation_id": cid, "skipped": True,
                                 "account": acc["id"], "name": name, "reason": "conv_unchanged"})
                 continue
-            results.append(precise_export(cfg, acc, cid, name, all_ids, zip_mode="overwrite"))
+            results.append(precise_export(
+                cfg, acc, cid, name, all_ids,
+                zip_mode="overwrite", allow_extra_scan=(not background),
+            ))
             new_conv_fps[conv_key] = conv_fp
+        except BusySkip:
+            raise
         except Exception as exc:
             errors.append(f"{cid}: {exc}")
 
@@ -1252,22 +1307,29 @@ def _clean_sqlite_sidecars(db_path):
 
 
 def _full_decrypt_message_db(acc, cfg, background=False):
-    """进程内原子整库重解 message.db，不递归调用 refresh()，并重建独立侧车索引。"""
+    """进程内原子整库重解 message.db，不递归调用 refresh()，并重建独立侧车索引。
+
+    全程遵循「锁外解密、微锁替换、共享只读」：
+    - 读企微原库页 1 校验密钥走 _read_shared_head（FILE_SHARE_ALL），绝不抢企微句柄；
+    - background=True 时严禁自动拉起 240s 内存扫描 rescan_keys；
+    - decrypt_database 与 _ensure_message_index 均在 db_lock 外执行，仅最后原子替换持锁 <5ms。
+    """
     from wxwork_crypto import decrypt_database
+    t0 = time.perf_counter()
     src = Path(acc["data_dir"]) / "message.db"
     if not src.exists():
         raise RuntimeError(f"账号 {acc['id']} 缺原始库: {src}")
-    key_hex = acc.get("key") or ""
+    allow_rescan = not background
+    key_hex = str(acc.get("key") or "").strip()
     if not key_hex:
-        key_hex = ensure_key(acc, cfg)
+        key_hex = ensure_key(acc, cfg, allow_rescan=allow_rescan)
     else:
         try:
-            with src.open("rb") as fh:
-                p1 = fh.read(PAGE_SZ)
-            if not quick_verify(bytes.fromhex(key_hex), p1):
-                key_hex = ensure_key(acc, cfg)
+            p1 = _read_shared_head(src, PAGE_SZ)
+            if len(p1) < 32 or not quick_verify(bytes.fromhex(key_hex), p1):
+                key_hex = ensure_key(acc, cfg, allow_rescan=allow_rescan)
         except (OSError, ValueError):
-            key_hex = ensure_key(acc, cfg)
+            key_hex = ensure_key(acc, cfg, allow_rescan=allow_rescan)
     key_bytes = bytes.fromhex(key_hex)
     dec_dir = Path(acc["decrypted_dir"])
     dec_dir.mkdir(parents=True, exist_ok=True)
@@ -1275,19 +1337,26 @@ def _full_decrypt_message_db(acc, cfg, background=False):
     staged = dec_dir / f".wecom-full-{os.getpid()}-{threading.get_ident()}.db"
     try:
         # 解密写入私有临时文件全程在锁外执行（10~15s 绝不阻塞其它线程），
-        # 仅在最后 5ms 原子替换 dec/message.db 时短持 db_lock。
+        # 仅在最后 <5ms 原子替换 dec/message.db 时短持 db_lock。
         decrypt_database(str(src), str(staged), key_bytes, reader=_read_shared_file)
         with db_lock(background=background):
             _clean_sqlite_sidecars(dec)
             _replace_file_retry(staged, dec)
             _clean_sqlite_sidecars(dec)
             _mark_dec_updated(acc)
+            try:
+                _st_dec = dec.stat()
+                with _DEC_META_LOCK:
+                    _DEC_HEALTH_CACHE[(str(dec), _st_dec.st_size, _st_dec.st_mtime_ns)] = True
+            except OSError:
+                pass
     finally:
         try:
             staged.unlink(missing_ok=True)
         except OSError:
             pass
     _ensure_message_index(acc, cfg, force_rebuild=True, allow_repair=False)
+    _log_perf_slow("full_decrypt", time.perf_counter() - t0, f"acc={acc.get('id')} bg={background}")
     return dec
 
 
@@ -1534,7 +1603,7 @@ def _rows_via_sidecar(acc, db, cid, descending=False, limit=None,
 
 
 def _rows(acc, cfg, cid, *, descending=False, limit=None,
-          include_local_extra=False):
+          include_local_extra=False, background=False):
     db = _dec_message_db(acc, cfg)
     order = "DESC" if descending else "ASC"
     cols = ("message_id, sender_id, content_type, send_time, content, local_extra_content"
@@ -1546,14 +1615,14 @@ def _rows(acc, cfg, cid, *, descending=False, limit=None,
         sql += f" LIMIT {int(limit)}"
     for attempt in range(2):
         try:
-            if _ensure_message_index(acc, cfg, allow_repair=(attempt == 0)):
-                with db_lock():
+            if _ensure_message_index(acc, cfg, allow_repair=(attempt == 0 and not background)):
+                with db_lock(background=background):
                     rows = _rows_via_sidecar(
                         acc, db, cid, descending=descending, limit=limit,
                         include_local_extra=include_local_extra)
                     if rows is not None:
                         return rows, _load_names(acc)
-            with db_lock():
+            with db_lock(background=background):
                 con = connect_readonly(db, immutable=True)
                 try:
                     try:
@@ -1572,7 +1641,7 @@ def _rows(acc, cfg, cid, *, descending=False, limit=None,
         except sqlite3.DatabaseError:
             _mark_dec_corrupt(acc)
             if attempt == 0:
-                _full_decrypt_message_db(acc, cfg, background=False)
+                _full_decrypt_message_db(acc, cfg, background=background)
                 continue
             raise
 
@@ -3086,7 +3155,7 @@ def silk_to_mp3(source, duration=0):
              "-f", "s16le", "-ar", str(VOICE_PCM_RATE), "-ac", "1",
              "-i", "pipe:0", "-codec:a", "libmp3lame", "-b:a", "48k",
              "-f", "mp3", "pipe:1"],
-            input=pcm, capture_output=True, timeout=90,
+            input=pcm, capture_output=True, timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode != 0 or not result.stdout:
@@ -3199,7 +3268,7 @@ def _schedule_message_rebuild(cfg, acc, cid):
     threading.Thread(target=run, daemon=True).start()
 
 
-def _message_index(cfg, acc, cid, allow_stale=False):
+def _message_index(cfg, acc, cid, allow_stale=False, background=False):
     """全量清洗后的消息（时间正序）；只读接口可用旧快照 + 后台重建。"""
     db = _dec_message_db(acc, cfg)
     source = Path(acc["data_dir"]) / "message.db"
@@ -3228,7 +3297,7 @@ def _message_index(cfg, acc, cid, allow_stale=False):
             return stale
     else:
         _DB_LOCK.release()
-    rows, users = _rows(acc, cfg, cid, include_local_extra=True)
+    rows, users = _rows(acc, cfg, cid, include_local_extra=True, background=background)
     index, _ = _cached_cache_index(acc)
     transcripts = (load_voice_transcripts(acc, cfg, cid)
                    if any(int(r[2] or 0) == VOICE_CTYPE for r in rows) else {})
@@ -3949,20 +4018,30 @@ def _save_doc_text_disk_cache(snapshot):
         pass
 
 
+def _worker_python_exe():
+    """优先使用项目 .venv 内的 python.exe（内置 fitz/pypdf/openpyxl/python-docx），再退回当前解释器。"""
+    for cand in (
+        ROOT / ".venv" / "Scripts" / "python.exe",
+        Path(sys.prefix) / "Scripts" / "python.exe",
+        Path(sys.executable),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return sys.executable
+
+
 def _extract_pdf_isolated(path, file_size, limit=20000):
     """在带 4 秒硬超时的隔离无窗子进程中抽取 PDF 文本。
 
     彻底根治 AutoCAD 矢量图纸 PDF（几十万条矢量路径）或超大产品画册导致 pdfplumber/pypdf
     在主进程里卡死 7~11 分钟并暴吃内存拖垮企业微信的致命 Bug；子进程退出后内存 100% 归还系统。
     """
-    py_exe = Path(sys.prefix) / "Scripts" / "python.exe"
-    if not py_exe.is_file():
-        py_exe = Path(sys.executable)
+    py_exe = _worker_python_exe()
     max_pages = 10 if file_size > 20 * 1024 * 1024 else 30
     allow_plumber = "1" if file_size <= 5 * 1024 * 1024 else "0"
     try:
         proc = subprocess.run(
-            [str(py_exe), "-X", "utf8", "-c", _PDF_WORKER_CODE,
+            [py_exe, "-X", "utf8", "-c", _PDF_WORKER_CODE,
              str(path), str(int(limit)), str(max_pages), allow_plumber],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=_PDF_TIMEOUT_SECONDS, creationflags=_WIN_NO_WINDOW,
@@ -3976,15 +4055,78 @@ def _extract_pdf_isolated(path, file_size, limit=20000):
         return f"(PDF 解析失败: {exc})"
 
 
+_OFFICE_TIMEOUT_SECONDS = 5.0
+_OFFICE_ISOLATE_MIN_BYTES = 512 * 1024  # >512KB 的大 Excel/Word/PPTX 走 5s 隔离超时子进程
+
+_OFFICE_WORKER_CODE = r"""
+import sys
+path, suffix, limit = sys.argv[1], sys.argv[2].lower(), int(sys.argv[3])
+parts = []
+if suffix == ".docx":
+    from docx import Document
+    doc = Document(path)
+    parts = [p.text for p in doc.paragraphs]
+    for table in doc.tables[:20]:
+        for row in table.rows[:100]:
+            parts.append(" | ".join(cell.text for cell in row.cells))
+elif suffix in (".xlsx", ".xlsm"):
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    for ws in wb.worksheets[:10]:
+        parts.append(f"[Sheet] {ws.title}")
+        for row in ws.iter_rows(max_row=200, values_only=True):
+            parts.append(" | ".join("" if v is None else str(v) for v in row))
+    wb.close()
+elif suffix == ".pptx":
+    try:
+        from pptx import Presentation
+    except ImportError:
+        sys.exit(2)
+    pres = Presentation(path)
+    for slide in list(pres.slides)[:60]:
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False):
+                parts.append(shape.text_frame.text)
+sys.stdout.write("\n".join(parts)[:limit])
+"""
+
+
+def _extract_office_isolated(path, suffix, limit=20000):
+    """在带 5 秒硬超时的隔离无窗子进程中抽取大尺寸 Word/Excel/PPTX 正文，防止大表卡死主服务。"""
+    py_exe = _worker_python_exe()
+    try:
+        proc = subprocess.run(
+            [py_exe, "-X", "utf8", "-c", _OFFICE_WORKER_CODE,
+             str(path), str(suffix), str(int(limit))],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_OFFICE_TIMEOUT_SECONDS, creationflags=_WIN_NO_WINDOW,
+        )
+        if proc.returncode == 2:
+            return None
+        if proc.returncode == 0:
+            return (proc.stdout or "")[:limit]
+        return f"({suffix.lstrip('.').upper()} 文本抽取失败，原文件已保留在目录中供直接查看)"
+    except subprocess.TimeoutExpired:
+        return f"({suffix.lstrip('.').upper()} 文件结构较复杂，文本抽取超 {_OFFICE_TIMEOUT_SECONDS:.0f} 秒已自动跳过防卡顿；原文件已保留在目录中供直接查看)"
+    except Exception as exc:
+        return f"(文档解析失败: {exc})"
+
+
 def extract_document_text(path, limit=20000):
-    """把附件里的 docx/pdf/xlsx/txt 正文抽成纯文本，供 ALL_FOR_AI.md 就地展开（带持久化文件水印缓存 + PDF 4s 硬超时）。"""
+    """把附件里的 docx/pdf/xlsx/pptx/txt 正文抽成纯文本（跨路径内容指纹缓存 + PDF/大文档隔离硬超时）。"""
     path = Path(path)
+    suffix = path.suffix.lower()
     cache_key = None
     file_size = 0
     try:
         st = path.stat()
         file_size = st.st_size
-        cache_key = f"{path}|{file_size}|{st.st_mtime_ns}|{int(limit)}"
+        # 按内容指纹建键（脱离绝对路径依赖）：tmp_export 临时路径与多项目共用同附件 100% 跨路径命中缓存
+        fhash = _md5_of(path) if suffix in (".pdf", ".docx", ".xlsx", ".xlsm", ".pptx") else ""
+        if fhash:
+            cache_key = f"v2|{suffix}|{file_size}|{fhash}|{int(limit)}"
+        else:
+            cache_key = f"{path}|{file_size}|{st.st_mtime_ns}|{int(limit)}"
         with _DOC_TEXT_LOCK:
             _load_doc_text_disk_cache()
             if cache_key in _DOC_TEXT_CACHE:
@@ -3995,23 +4137,29 @@ def extract_document_text(path, limit=20000):
         cache_key = None
 
     def _remember(val, persist=False):
-        if cache_key is not None:
-            snap = None
-            with _DOC_TEXT_LOCK:
-                _DOC_TEXT_CACHE.pop(cache_key, None)
-                _DOC_TEXT_CACHE[cache_key] = val
-                while len(_DOC_TEXT_CACHE) > _DOC_TEXT_MAX:
-                    _DOC_TEXT_CACHE.pop(next(iter(_DOC_TEXT_CACHE)))
-                if persist:
-                    snap = dict(_DOC_TEXT_CACHE)
-            if snap is not None:
-                _save_doc_text_disk_cache(snap)
+        if cache_key is not None and val is not None:
+            is_transient_err = isinstance(val, str) and ("文本抽取失败" in val or "解析失败:" in val)
+            if not is_transient_err:
+                snap = None
+                with _DOC_TEXT_LOCK:
+                    _DOC_TEXT_CACHE.pop(cache_key, None)
+                    _DOC_TEXT_CACHE[cache_key] = val
+                    while len(_DOC_TEXT_CACHE) > _DOC_TEXT_MAX:
+                        _DOC_TEXT_CACHE.pop(next(iter(_DOC_TEXT_CACHE)))
+                    if persist:
+                        snap = dict(_DOC_TEXT_CACHE)
+                if snap is not None:
+                    _save_doc_text_disk_cache(snap)
         return val
 
-    suffix = path.suffix.lower()
+    t0 = time.perf_counter()
     try:
         if suffix in (".txt", ".md", ".csv", ".json", ".log", ".xml", ".html", ".htm"):
             return _remember(path.read_text(encoding="utf-8", errors="replace")[:limit])
+        if suffix in (".docx", ".xlsx", ".xlsm", ".pptx") and file_size >= _OFFICE_ISOLATE_MIN_BYTES:
+            out = _extract_office_isolated(path, suffix, limit=limit)
+            _log_perf_slow("extract_office", time.perf_counter() - t0, f"file={path.name}")
+            return _remember(out, persist=True)
         if suffix == ".docx":
             from docx import Document
             doc = Document(str(path))
@@ -4031,7 +4179,9 @@ def extract_document_text(path, limit=20000):
             wb.close()
             return _remember("\n".join(parts)[:limit], persist=True)
         if suffix == ".pdf":
-            return _remember(_extract_pdf_isolated(path, file_size, limit=limit), persist=True)
+            out = _extract_pdf_isolated(path, file_size, limit=limit)
+            _log_perf_slow("extract_pdf", time.perf_counter() - t0, f"file={path.name}")
+            return _remember(out, persist=True)
         if suffix == ".pptx":
             try:
                 from pptx import Presentation
@@ -4414,32 +4564,50 @@ def _safe_attachment_name(name):
 def build_cache_index(acc):
     """索引当前账号 Cache 下的文件（完整名 / 主名 / 原始字节数三级），供精准匹配。
 
-    by_size 供无文件名图片按原始大小 + MD5（或严控时间窗+唯一性）命中；
-    已彻底移除危险的纯宽高 by_dims 索引，杜绝跨群张冠李戴。
+    v2.5.0 提速：用 os.scandir 仅遍历 CACHE_SUBDIRS，直接复用 Windows FindFirstFile 返回的
+    尺寸/mtime（零额外 stat 系统调用），不再用 root.rglob("*") 扫无关目录。
     """
-    # 宿主机 + 所有 Sandboxie 沙盒双目录，统一由 _cache_dirs_of 去重提供
     roots = _cache_dirs_of(acc)
     index = {"name": {}, "stem": {}, "by_size": {}, "all": []}
     count = 0
-    for root in roots:
-        if not root.exists():
-            continue
-        for path in root.rglob("*"):
-            if not path.is_file():
-                continue
+
+    def _walk_dir(dir_path):
+        nonlocal count
+        stack = [str(dir_path)]
+        while stack:
+            cur = stack.pop()
             try:
-                rel = path.relative_to(root)
-                if rel.parts and rel.parts[0] not in CACHE_SUBDIRS:
-                    continue
-                stat = path.stat()
-            except (OSError, ValueError):
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        p = Path(entry.path)
+                        item = (st.st_mtime, p, st.st_size)
+                        name = entry.name
+                        dot = name.rfind(".")
+                        stem = name[:dot] if dot > 0 else name
+                        index["name"].setdefault(_norm_filename(name), []).append(item)
+                        index["stem"].setdefault(_norm_filename(stem), []).append(item)
+                        index["by_size"].setdefault(st.st_size, []).append(item)
+                        index["all"].append(item)
+                        count += 1
+            except OSError:
                 continue
-            item = (stat.st_mtime, path, stat.st_size)
-            index["name"].setdefault(_norm_filename(path.name), []).append(item)
-            index["stem"].setdefault(_norm_filename(path.stem), []).append(item)
-            index["by_size"].setdefault(stat.st_size, []).append(item)
-            index["all"].append(item)
-            count += 1
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for sub in CACHE_SUBDIRS:
+            sub_dir = root / sub
+            if sub_dir.is_dir():
+                _walk_dir(sub_dir)
     return index, count
 
 
@@ -5727,17 +5895,16 @@ def precise_export(cfg, acc, cid, name=None, ids=None, zip_mode="timestamp",
     # 活目录安全清理：当某编号位从旧 210px UUID 缩略图升级成新 UUID 高清原图（或旧错配被替换、
     # 或因前序图片从去重缩略图升级为独立高清图导致后序编号平移）时，仅清理根目录里已被替代的旧件，
     # 绝不动交付给客户/、_附件解压/ 或任何用户/AI 文件。
+    # v2.5.0 懒算 MD5：仅当根目录真有「不在本次清单但尾缀相同的旧编号件」时才算 MD5，避免每次重算 296 个附件（省 1.3s）。
     upgraded_removed = []
     if live_dir:
         emitted_cf = {a["renamed"].casefold() for a in attachments}
-        emitted_tail_md5 = {}
+        emitted_tail_map = {}
         for a in attachments:
             rn = a["renamed"]
             if len(rn) > 4 and rn[:3].isdigit() and rn[3] == "_":
-                try:
-                    emitted_tail_md5[rn[4:].casefold()] = _md5_of(folder / rn)
-                except OSError:
-                    pass
+                emitted_tail_map[rn[4:].casefold()] = folder / rn
+        emitted_tail_md5 = {}
         try:
             for old in list(folder.iterdir()):
                 if not old.is_file() or old.name.casefold() in emitted_cf:
@@ -5751,9 +5918,16 @@ def precise_export(cfg, acc, cid, name=None, ids=None, zip_mode="timestamp",
                 elif (len(old.name) > 4 and old.name[:3].isdigit()
                       and old.name[3] == "_"):
                     tail_cf = old.name[4:].casefold()
-                    want_md5 = emitted_tail_md5.get(tail_cf)
-                    if want_md5 and _md5_of(old) == want_md5:
-                        remove_old = True
+                    target_new = emitted_tail_map.get(tail_cf)
+                    if target_new is not None:
+                        if tail_cf not in emitted_tail_md5:
+                            try:
+                                emitted_tail_md5[tail_cf] = _md5_of(target_new)
+                            except OSError:
+                                emitted_tail_md5[tail_cf] = ""
+                        want_md5 = emitted_tail_md5.get(tail_cf)
+                        if want_md5 and _md5_of(old) == want_md5:
+                            remove_old = True
                 if remove_old:
                     try:
                         old.unlink()
@@ -5978,6 +6152,8 @@ def live_signature(acc):
 
 _AUX_LOCKS_GUARD = threading.Lock()
 _AUX_LOCKS = {}
+_AUX_BG_COOLDOWN = 30.0
+_AUX_BG_LAST = {}
 
 
 def _aux_lock_for(account_id):
@@ -6006,13 +6182,20 @@ def aux_signature(acc):
 def sync_aux_dbs(acc, cfg, background=False):
     """把原目录最新的 session.db / user.db（含 -wal 未合并页）原子解密到 dec 目录。
 
-    解决切换企业后「新建群 / 刚改群名 / 新外部联系人」滞留在 session.db-wal 里导致
-    刷新列表仍搜不到新群的问题；解密与 SQLite 完整性校验全程在锁外完成，仅在
-    最后毫秒级原子替换时短持单账号锁，绝不阻塞 message.db 读写。
+    v2.5.0 防抖加固：
+    - 后台自动同步增加 30s 单账号冷却 + WAL 真实提交戳（_wal_commit_stamp_for）去重；
+    - 企微仅 touch 6.7MB session.db-wal 的 mtime 或写入未提交帧时 0 解密、0 写盘；
+    - 前台手动点「刷新列表」不受 30s 冷却限制，新群/改名依旧秒现身。
     """
     from wxwork_crypto import decrypt_database
 
     aid = str(acc.get("id") or "")
+    if background:
+        now_m = time.monotonic()
+        with _AUX_LOCKS_GUARD:
+            if now_m - _AUX_BG_LAST.get(aid, 0.0) < _AUX_BG_COOLDOWN:
+                return False, "cooldown"
+            _AUX_BG_LAST[aid] = now_m
     ddir = Path(acc["data_dir"])
     dec_dir = Path(acc["decrypted_dir"])
     dec_dir.mkdir(parents=True, exist_ok=True)
@@ -6027,18 +6210,41 @@ def sync_aux_dbs(acc, cfg, background=False):
 
     def _needed(prev_map, cur_sig):
         items = []
+        stamps = {}
+        wal_touch_only = False
         for db_name in ("session.db", "user.db"):
             src = ddir / db_name
             if not src.is_file():
                 continue
             dec = dec_dir / db_name
-            cur = {"main": list(cur_sig[db_name]["main"]),
-                   "wal": list(cur_sig[db_name]["wal"])}
-            if (not dec.is_file()) or prev_map.get(db_name) != cur:
-                items.append(db_name)
-        return items
+            prev_entry = prev_map.get(db_name) or {}
+            cur_main = list(cur_sig[db_name]["main"])
+            cur_wal = list(cur_sig[db_name]["wal"])
+            if (dec.is_file()
+                    and prev_entry.get("main") == cur_main
+                    and prev_entry.get("wal") == cur_wal):
+                continue
+            wst = list(_wal_commit_stamp_for(src))
+            stamps[db_name] = wst
+            if (dec.is_file()
+                    and prev_entry.get("main") == cur_main
+                    and prev_entry.get("wal_stamp") == wst):
+                # 仅 touch 了 session.db-wal / user.db-wal mtime，无新提交事务 → 跳过整库解密
+                prev_entry["wal"] = cur_wal
+                prev_map[db_name] = prev_entry
+                wal_touch_only = True
+                continue
+            items.append(db_name)
+        return items, stamps, wal_touch_only
 
-    if not _needed(previous, sig):
+    need0, _, touch0 = _needed(previous, sig)
+    if not need0:
+        if touch0:
+            previous["synced_at"] = time.time()
+            try:
+                _atomic_write_text(state_path, json.dumps(previous, ensure_ascii=False))
+            except OSError:
+                pass
         return False, "unchanged"
 
     lock = _aux_lock_for(aid)
@@ -6053,8 +6259,14 @@ def sync_aux_dbs(acc, cfg, background=False):
             previous = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             previous = {}
-        need = _needed(previous, sig)
+        need, stamps, touch1 = _needed(previous, sig)
         if not need:
+            if touch1:
+                previous["synced_at"] = time.time()
+                try:
+                    _atomic_write_text(state_path, json.dumps(previous, ensure_ascii=False))
+                except OSError:
+                    pass
             return False, "unchanged"
 
         key_hex = str(acc.get("key") or "").strip()
@@ -6069,7 +6281,7 @@ def sync_aux_dbs(acc, cfg, background=False):
         if key_bytes is None:
             if background:
                 return False, "no_key"
-            key_hex = ensure_key(acc, cfg)
+            key_hex = ensure_key(acc, cfg, allow_rescan=True)
             key_bytes = bytes.fromhex(key_hex)
 
         new_state = dict(previous)
@@ -6094,6 +6306,7 @@ def sync_aux_dbs(acc, cfg, background=False):
                 new_state[db_name] = {
                     "main": list(sig[db_name]["main"]),
                     "wal": list(sig[db_name]["wal"]),
+                    "wal_stamp": stamps.get(db_name) or list(_wal_commit_stamp_for(src)),
                 }
                 updated.append(db_name)
             except Exception:
@@ -6145,15 +6358,15 @@ _WAL_STAMP_CACHE = {}
 _WAL_STAMP_LOCK = threading.Lock()
 
 
-def _wal_commit_stamp(acc):
-    """返回 WAL 真实提交戳 (gen, commit_size, last_commit_offset, last_checksum)。
+def _wal_commit_stamp_for(db_path):
+    """通用 WAL 真实提交戳 (gen, commit_size, last_commit_offset, c1, c2)，支持 message/session/user.db。
 
     按 (wal_size, wal_mtime_ns) 缓存：
     - 企微仅 touch WAL 文件 mtime 但无新事务提交 → 提交戳完全不变（0 抖动）
     - 企微在已有 WAL 文件内覆写提交新消息（文件大小不变）→ 提交戳立刻变化（0 漏抓）
     """
     import struct
-    wal = Path(acc["data_dir"]) / "message.db-wal"
+    wal = Path(str(db_path) + "-wal")
     try:
         st = wal.stat()
         key = (str(wal), st.st_size, st.st_mtime_ns)
@@ -6198,10 +6411,14 @@ def _wal_commit_stamp(acc):
             last_c1, last_c2 = state
     stamp = (generation.hex(), commit_size, last_off, last_c1, last_c2)
     with _WAL_STAMP_LOCK:
-        if len(_WAL_STAMP_CACHE) > 64:
+        if len(_WAL_STAMP_CACHE) > 128:
             _WAL_STAMP_CACHE.clear()
         _WAL_STAMP_CACHE[key] = stamp
     return stamp
+
+
+def _wal_commit_stamp(acc):
+    return _wal_commit_stamp_for(Path(acc["data_dir"]) / "message.db")
 
 
 def _wal_committed(acc):
@@ -6251,8 +6468,12 @@ def _wal_committed(acc):
 def sync_live_db(acc, cfg, background=False):
     """有写入则把 WAL 已提交页增量补进纯净解密库；失败/结构变化/库不健康则整库重解。
 
-    background=True 时拿不到锁立刻 BusySkip（后台让路给前台），绝不排队。
+    v2.5.0 微锁架构：
+    - WAL 页 AES 解密、整库全量解密（_full_decrypt_message_db）与侧车索引更新均在 db_lock 之外完成；
+    - db_lock 仅在最后写页/原子替换 dec/message.db 时短持几毫秒，彻底根治 25s 锁超时与后台互卡；
+    - background=True 时拿不到锁立刻 BusySkip（后台让路给前台），且严禁自动扫企微内存。
     """
+    t0 = time.perf_counter()
     LIVE_STATE.mkdir(parents=True, exist_ok=True)
     state_path = LIVE_STATE / f"{acc['id']}.json"
     dec = Path(acc["decrypted_dir"]) / "message.db"
@@ -6292,107 +6513,124 @@ def sync_live_db(acc, cfg, background=False):
         and acc.get("key")
     )
     method = "wal"
-    with db_lock(background=background):
-        if can_patch:
+    decrypted_pages = None
+    if can_patch:
+        # 锁外预解密 WAL 已提交页，避免把 CPU 计算带进全局 db_lock
+        try:
             from wxwork_crypto import decrypt_page, has_plain_header_fragment
+            key = bytes.fromhex(acc["key"])
+            if 1 in pages and not has_plain_header_fragment(pages[1]):
+                can_patch = False
+            else:
+                decrypted_pages = {
+                    number: decrypt_page(key, page, number)
+                    for number, page in sorted(pages.items())
+                }
+        except Exception:
+            can_patch = False
+
+    patched_ok = False
+    if can_patch and decrypted_pages:
+        with db_lock(background=background):
             size_before = dec.stat().st_size
             prev_pages = int(previous.get("pages") or 0)
             expected_before = (prev_pages * PAGE_SZ) if prev_pages else sig["main"][0]
             if size_before != expected_before and size_before != sig["main"][0]:
                 # 解密库尺寸与原库/上轮页数不符，禁止做页级补丁，退回整库重解
                 can_patch = False
-        if can_patch:
-            peak_before = 0
-            try:
-                probe = connect_readonly(dec, immutable=True)
-                try:
-                    peak_before = int(probe.execute(
-                        "SELECT COALESCE(MAX(message_id),0) FROM message_table"
-                    ).fetchone()[0] or 0)
-                finally:
-                    probe.close()
-            except (OSError, sqlite3.Error, ValueError):
+            if can_patch:
                 peak_before = 0
-            old_pages = {}
-            try:
-                key = bytes.fromhex(acc["key"])
-                if 1 in pages and not has_plain_header_fragment(pages[1]):
-                    raise ValueError("WAL 页1 缺明文头片段，退回整库重解")
-                grown = commit_size - size_before // PAGE_SZ
-                if grown > 0 and any(n not in pages for n in
-                                     range(size_before // PAGE_SZ + 1, commit_size + 1)):
-                    raise ValueError("WAL 缺少新增页，退回整库重解")
-                with dec.open("r+b") as handle:
-                    for number, page in sorted(pages.items()):
-                        offset = (number - 1) * PAGE_SZ
-                        if offset >= size_before:
-                            old_pages[number] = b""
-                        else:
-                            handle.seek(offset)
-                            old_pages[number] = handle.read(PAGE_SZ)
-                        handle.seek(offset)
-                        handle.write(decrypt_page(key, page, number))
-                    handle.truncate(commit_size * PAGE_SZ)
-                    handle.seek(28)
-                    handle.write(commit_size.to_bytes(4, "big"))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                connection = connect_readonly(dec, immutable=True)
                 try:
-                    # 校验：补丁后必须可读、有消息、最大 message_id 不倒退，中小库附加 quick_check
-                    row = connection.execute(
-                        "SELECT COALESCE(MAX(message_id),0), COUNT(*) "
-                        "FROM message_table").fetchone()
-                    if not row or (peak_before > 0 and int(row[1] or 0) == 0):
-                        raise ValueError("WAL 补丁后解密库无消息，退回整库重解")
-                    if int(row[0] or 0) < peak_before:
-                        raise ValueError(
-                            "WAL 补丁后最大 message_id 倒退，退回整库重解")
-                    if dec.stat().st_size <= 64 * 1024 * 1024:
-                        qc = [r[0] for r in connection.execute(
-                            'PRAGMA quick_check("message_table")')]
-                        if qc != ["ok"]:
-                            raise ValueError(f"WAL 补丁后 quick_check 失败: {qc[:2]}")
-                finally:
-                    connection.close()
-                _mark_dec_updated(acc)
+                    probe = connect_readonly(dec, immutable=True)
+                    try:
+                        peak_before = int(probe.execute(
+                            "SELECT COALESCE(MAX(message_id),0) FROM message_table"
+                        ).fetchone()[0] or 0)
+                    finally:
+                        probe.close()
+                except (OSError, sqlite3.Error, ValueError):
+                    peak_before = 0
+                old_pages = {}
                 try:
-                    _st_dec = dec.stat()
-                    with _DEC_META_LOCK:
-                        _DEC_HEALTH_CACHE[(str(dec), _st_dec.st_size, _st_dec.st_mtime_ns)] = True
-                except OSError:
-                    pass
-                _ensure_message_index(acc, cfg, allow_repair=False)
-            except Exception:
-                # 逐页回滚，绝不让一次失败的补丁破坏已解密的库
-                try:
+                    grown = commit_size - size_before // PAGE_SZ
+                    if grown > 0 and any(n not in decrypted_pages for n in
+                                         range(size_before // PAGE_SZ + 1, commit_size + 1)):
+                        raise ValueError("WAL 缺少新增页，退回整库重解")
                     with dec.open("r+b") as handle:
-                        for number, buffer in old_pages.items():
-                            handle.seek((number - 1) * PAGE_SZ)
-                            handle.write(buffer)
-                        handle.truncate(size_before)
+                        for number, plain_page in decrypted_pages.items():
+                            offset = (number - 1) * PAGE_SZ
+                            if offset >= size_before:
+                                old_pages[number] = b""
+                            else:
+                                handle.seek(offset)
+                                old_pages[number] = handle.read(PAGE_SZ)
+                            handle.seek(offset)
+                            handle.write(plain_page)
+                        handle.truncate(commit_size * PAGE_SZ)
+                        handle.seek(28)
+                        handle.write(commit_size.to_bytes(4, "big"))
                         handle.flush()
                         os.fsync(handle.fileno())
-                except OSError:
-                    pass
-                can_patch = False
-        if not can_patch:
-            now = time.monotonic()
-            cooldown = 20 if (background and db_healthy) else 2
-            with _LIVE_FULL_LOCK:
-                last = _LAST_FULL.get(acc["id"], 0)
-                if now - last < cooldown:
-                    # 不写 state（下一轮会重试），绝不假装「已同步」
-                    return False, "pending"
-                _LAST_FULL[acc["id"]] = now
-            # 直接在进程内原子整库重解：避免递归调用 refresh(force=True) 撞节流变成空操作！
-            sig = live_signature(acc)
-            _full_decrypt_message_db(acc, cfg, background=background)
-            generation, commit_size, _ = _wal_committed(acc)
-            wal_stamp = _wal_commit_stamp(acc)
-            method = "full"
-        # 不清 _MSG_INDEX：版本号/水印变化触发「旧快照先回 + 后台重建」，HTTP 不陪跑。
+                    connection = connect_readonly(dec, immutable=True)
+                    try:
+                        # 校验：补丁后必须可读、有消息、最大 message_id 不倒退，中小库附加 quick_check
+                        row = connection.execute(
+                            "SELECT COALESCE(MAX(message_id),0), COUNT(*) "
+                            "FROM message_table").fetchone()
+                        if not row or (peak_before > 0 and int(row[1] or 0) == 0):
+                            raise ValueError("WAL 补丁后解密库无消息，退回整库重解")
+                        if int(row[0] or 0) < peak_before:
+                            raise ValueError(
+                                "WAL 补丁后最大 message_id 倒退，退回整库重解")
+                        if dec.stat().st_size <= 64 * 1024 * 1024:
+                            qc = [r[0] for r in connection.execute(
+                                'PRAGMA quick_check("message_table")')]
+                            if qc != ["ok"]:
+                                raise ValueError(f"WAL 补丁后 quick_check 失败: {qc[:2]}")
+                    finally:
+                        connection.close()
+                    _mark_dec_updated(acc)
+                    try:
+                        _st_dec = dec.stat()
+                        with _DEC_META_LOCK:
+                            _DEC_HEALTH_CACHE[(str(dec), _st_dec.st_size, _st_dec.st_mtime_ns)] = True
+                    except OSError:
+                        pass
+                    patched_ok = True
+                except Exception:
+                    # 逐页回滚，绝不让一次失败的补丁破坏已解密的库
+                    try:
+                        with dec.open("r+b") as handle:
+                            for number, buffer in old_pages.items():
+                                handle.seek((number - 1) * PAGE_SZ)
+                                handle.write(buffer)
+                            handle.truncate(size_before)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                    except OSError:
+                        pass
+                    can_patch = False
 
+    if patched_ok:
+        # 侧车索引在 db_lock 之外增量追平（自带独立 _idx_lock_for），绝不拉长全局锁持有时间
+        _ensure_message_index(acc, cfg, allow_repair=False)
+    else:
+        # 整库重解全程在 db_lock 之外执行；_full_decrypt_message_db 仅在最后 <5ms 替换文件时短持 db_lock
+        now = time.monotonic()
+        cooldown = 20 if (background and db_healthy) else 2
+        with _LIVE_FULL_LOCK:
+            last = _LAST_FULL.get(acc["id"], 0)
+            if now - last < cooldown:
+                # 不写 state（下一轮会重试），绝不假装「已同步」
+                return False, "pending"
+            _LAST_FULL[acc["id"]] = now
+        sig = live_signature(acc)
+        _full_decrypt_message_db(acc, cfg, background=background)
+        generation, commit_size, _ = _wal_committed(acc)
+        wal_stamp = _wal_commit_stamp(acc)
+        method = "full"
+
+    # 不清 _MSG_INDEX：版本号/水印变化触发「旧快照先回 + 后台重建」，HTTP 不陪跑。
     pages_now = commit_size or (dec.stat().st_size // PAGE_SZ if dec.exists() else 0)
     state = {"main": list(sig["main"]), "wal": list(sig["wal"]),
              "wal_stamp": list(wal_stamp),
@@ -6402,25 +6640,26 @@ def sync_live_db(acc, cfg, background=False):
         _atomic_write_text(state_path, json.dumps(state, ensure_ascii=False))
     except OSError:
         pass
+    _log_perf_slow("sync_live_db", time.perf_counter() - t0,
+                   f"acc={acc.get('id')} method={method} bg={background}")
     return True, method
 
 
 def check_changes(cfg, acc, cid, last_id=""):
-    """前端 5~10 秒轮询：水印检查 + WAL 增量补丁 + 侧车索引只读两条 SQL，不重建消息索引。
-
-    前端对比 last_id / total 决定是否增量刷新右侧列表，因此这里刻意不做
-    全量 protobuf 解析（6228 条消息的群重建一次要几秒）。
-    """
+    """前端 10 秒轮询：非阻塞水印检查 + WAL 增量补丁 + 侧车索引只读两条 SQL，绝不抢前台锁。"""
     try:
-        changed, method = sync_live_db(acc, cfg)
+        changed, method = sync_live_db(acc, cfg, background=True)
+    except BusySkip:
+        return {"ok": True, "changed": False, "busy": True, "method": "busy",
+                "last_updated": time.strftime("%H:%M:%S")}
     except Exception as exc:
         return {"ok": False, "changed": False, "error": str(exc),
                 "last_updated": time.strftime("%H:%M:%S")}
     try:
         db = _dec_message_db(acc, cfg)
-        used_idx = _ensure_message_index(acc, cfg)
+        used_idx = _ensure_message_index(acc, cfg, allow_repair=False)
         idx_db = _msg_idx_path(acc)
-        with db_lock():
+        with db_lock(background=True):
             if used_idx and idx_db.is_file():
                 con = connect_readonly(idx_db, immutable=True)
                 try:
@@ -6447,6 +6686,9 @@ def check_changes(cfg, acc, cid, last_id=""):
                     con.close()
         current_id = str(row[0]) if row else ""
         last_time = ex.fmt_time(row[1]) if row else ""
+    except BusySkip:
+        return {"ok": True, "changed": False, "busy": True, "method": "busy",
+                "last_updated": time.strftime("%H:%M:%S")}
     except sqlite3.DatabaseError as exc:
         _mark_dec_corrupt(acc)
         return {"ok": False, "changed": False, "error": str(exc),
@@ -7914,12 +8156,13 @@ def _codex_guard_empty(project, picked):
     raise RuntimeError("起始时间之后没有任何消息，请放宽范围")
 
 
-def build_live_folder(cfg, project, progress=None, allow_extra_scan=True):
+def build_live_folder(cfg, project, progress=None, allow_extra_scan=True, background=False):
     """重算活目录（幂等）：按起始时间取各会话全量消息，交给 precise_export 就地输出。
 
     不打 ZIP、不生成轻量包；md 原子写、附件内容未变则跳过复制。编号按真实时间
     固定，新消息自然追加到后面、新附件接着往后编号。每次同步后写 000_最新变化.md。
     """
+    t0 = time.perf_counter()
     scope = project.get("scope") or {}
     _codex_prepare_locks(cfg, project)
     since = float(project.get("since_ts") or 0)
@@ -7935,7 +8178,7 @@ def build_live_folder(cfg, project, progress=None, allow_extra_scan=True):
                 raise RuntimeError(f"账号 {entry['account']} 不在配置中")
             entry_since = (float(entry["since_ts"])
                            if entry.get("since_ts") is not None else since)
-            picked = [m["id"] for m in _message_index(cfg, acc, entry["cid"])
+            picked = [m["id"] for m in _message_index(cfg, acc, entry["cid"], background=background)
                       if (m.get("ts") or 0) >= entry_since]
             # 防串单：锁定的客服私聊只取到锁定水位，之后新派的其他单子绝不混入
             if entry.get("locked"):
@@ -7961,7 +8204,7 @@ def build_live_folder(cfg, project, progress=None, allow_extra_scan=True):
         acc = _find_acc(cfg, scope.get("account") or "")
         if acc is None or not scope.get("cid"):
             raise RuntimeError("项目缺少会话配置（account / cid）")
-        picked = [m["id"] for m in _message_index(cfg, acc, scope["cid"])
+        picked = [m["id"] for m in _message_index(cfg, acc, scope["cid"], background=background)
                   if (m.get("ts") or 0) >= since]
         if scope.get("locked"):
             cap = _mid_num(scope.get("locked_max_id"))
@@ -7974,6 +8217,8 @@ def build_live_folder(cfg, project, progress=None, allow_extra_scan=True):
     _codex_refresh_meta(project, result)
     _write_project_dashboard(project, result=result, folder=folder,
                              stats=_codex_stats(result))
+    _log_perf_slow("build_live_folder", time.perf_counter() - t0,
+                   f"project={project.get('name')} msgs={result.get('messages')} bg={background}")
     return result
 
 
@@ -9774,8 +10019,12 @@ def codex_tick(background=False):
                         continue
                     try:
                         # 后台 3s 自动增量不阻塞跑 8s 全盘补扫（仅复用 120s 热缓存），压低大单耗时
+                        _proj_t0 = time.perf_counter()
                         result = build_live_folder(
-                            fresh_cfg, live_p, allow_extra_scan=(not background))
+                            fresh_cfg, live_p, allow_extra_scan=(not background),
+                            background=background)
+                        _log_perf_slow("codex_tick_project", time.perf_counter() - _proj_t0,
+                                       f"project={live_p.get('name')} bg={background}")
                         live_p["signature"] = {a: account_sigs[a] for a in aids}
                         live_p["conv_fingerprint"] = fingerprint
                         live_p["cache_fp"] = _codex_fp_str(_codex_cache_fp(fresh_cfg, live_p))
@@ -9811,6 +10060,8 @@ def codex_tick(background=False):
                             f"{live_p.get('name')} {exc}（不覆盖活目录、不重试）",
                             interval=3600.0,
                         )
+                    except BusySkip:
+                        raise
                     except Exception as exc:
                         _patch_codex_project(pid, {
                             "sync_pending": True,

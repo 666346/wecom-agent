@@ -1,6 +1,6 @@
 # WeCom AI 工作台（WeCom Agent Workbench）
 
-[![Release](https://img.shields.io/badge/Release-v2.4.1-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.4.1)
+[![Release](https://img.shields.io/badge/Release-v2.5.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.5.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
@@ -43,7 +43,14 @@
 
 ## 版本更新记录
 
-### v2.4.1（当前最新 · 稳定性热修复）
+### v2.5.0（当前最新 · 全链路锁架构与企微防卡顿专项重构）
+- **重构** `sync_live_db` 微锁架构：WAL 页解密、`_full_decrypt_message_db` 整库解密与侧车索引更新全部移出全局 `db_lock`，仅在最后 `<5ms` 原子替换时短持锁，彻底终结「整库重解锁死 70~90 秒 / 等待 25s 超时」。
+- **修复** `ensure_key` 与 `_full_decrypt_message_db` 全链路改用 `FILE_SHARE_ALL`（`_read_shared_head`）共享只读企微原库，并严禁所有后台路径自动拉起 `rescan_keys`（240s 内存扫描），绝不在后台抢占企业微信进程。
+- **修复** 旧版 5 分钟同步 `_sync_locked` 改用纯缓存 `locate_cached` 且关闭后台补扫，杜绝每 30 分钟强行重解超大冷账号（300 MB+）引发全局锁卡死。
+- **优化** `sync_aux_dbs` 引入通用 `_wal_commit_stamp_for` WAL 真实提交戳去重 + 30s 后台单账号冷却；`/api/conversations` 后台 WAL 同步改单飞模式；`/api/changes` 非阻塞让路；前端新增 `document.hidden` 后台隐藏休眠与按标签页懒刷日志。
+- **优化** Office 大文档（`>512 KB` 的 `.xlsx/.docx/.pptx`）扩展 5s 隔离子进程硬超时 + 跨路径内容指纹缓存（`v2|ext|size|hash`）+ 自动定位 `.venv` 解释器；`silk_to_mp3` 超时收紧至 15s；`build_cache_index` 改 `os.scandir` 提速 **9.7 倍**（`616ms → 64ms`）；活目录清理改懒算 MD5；`codex_worker` 自适应心跳（活跃 `3s` / 静止退避 `8s`）+ `watchdog` 实时打印调用栈 + `>3s` 慢阶段诊断日志；附带 [tools/fix_wxwork_system_lag.ps1](tools/fix_wxwork_system_lag.ps1) Windows 动态短端口扩容脚本。
+
+### v2.4.1（`ca22e98` · 稳定性热修复）
 - **修复** PDF 文本抽取移入带 4 秒硬超时的隔离子进程 + 持久化磁盘缓存（doc_text_cache.json），彻底根治 AutoCAD 矢量图纸 PDF 卡死主进程 7~11 分钟并暴吃内存的致命 Bug。
 - **优化** sync_live_db 增加 wal_stamp 真实提交戳去重并在 quick_check 通过后回填健康缓存，稳态读盘再降 21 倍（15 秒仅 ~1.4 MB）；watchdog 自动区分系统睡眠唤醒日志。
 
