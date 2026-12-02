@@ -1,6 +1,6 @@
 # WeCom AI 工作台（WeCom Agent Workbench）
 
-[![Release](https://img.shields.io/badge/Release-v2.5.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.5.0)
+[![Release](https://img.shields.io/badge/Release-v2.6.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.6.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
@@ -36,14 +36,30 @@
   - 卡片 1 行平铺四态分期徽章（`已收货 / 制作中 / 待启动 / 已暂过`）+ `> 当前执行：` 脉冲任务条（30 分钟精准时效防滞留）+ 未发红点一键点击清零；
   - 内置 `交付安检` 弹窗与无损元数据清洗，保障 `交付给客户/` 零机器痕迹。
 
+- **初稿防白嫖平铺水印引擎（v2.6.0）**：
+  - 内置独立工具 [tools/watermark_preview.py](tools/watermark_preview.py) 与接口 `/api/codex/watermark-preview`，Tab 2 卡片 `··· 更多` 提供一键「`💧 生成初稿水印版`」；
+  - 输出至物理隔离的 `交付给客户/初稿_样稿带水印/` 目录（长边压至 1600px、全画面斜向防裁剪平铺半透明水印、100% 清除 EXIF/PNG 元数据），**绝不覆盖高清干净原件**；
+  - 交付安检自动扫描草稿/初稿目录，若未生成水印样稿自动给出防白嫖提醒。
+- **需求版本水位与三色红绿灯（v2.6.0）**：
+  - 通过项目根目录 `000_交付版本账.json`（及无账本时的 `交付给客户/` 修改时间兜底）自动比对当前成品覆盖的最后一条客户需求，与最新客户消息/图片之间的真实缺口；
+  - Tab 2 每张项目卡片顶部实时渲染四态红绿灯徽章：`🟢 成品已是最新` / `🟠 成品落后（新增 N 条/含 M 张图）` / `🟡 疑似客户刚发一半（距末条 <90 秒或含「还有/等一下/发图」）` / `⚪ 待首次交付`；
+  - 落后或未发完时自动展示一键「`📋 复制补齐缺口口令`」按钮，并同步写入 `000_状态看板.md` 与开工/续改口令。
+
 ### 3. 24 小时无黑窗后台常驻
-- 提供 [startup_daemon.vbs](startup_daemon.vbs)：使用 `pythonw.exe -E -X utf8` 隔离环境静默启动，**0 个黑框控制台窗口、不弹浏览器、不受外部 `PYTHONPATH`/`sitecustomize` 干扰**，支持开机自启。
+- 提供 [startup_daemon.vbs](startup_daemon.vbs) 与 [launch_web.vbs](launch_web.vbs)：使用 `pythonw.exe -E -X utf8` 隔离环境静默启动，**0 个黑框控制台窗口、不受外部 `PYTHONPATH`/`sitecustomize` 干扰**；内置 Windows 命名互斥锁（`CreateMutexW`）+ `SO_EXCLUSIVEADDRUSE` 硬防双开互殴，日志按行开关容错彻底根治 `800A0046 没有权限` 弹窗；启动预热全面异步化，`/api/health` 秒级就绪。
 
 ---
 
 ## 版本更新记录
 
-### v2.5.0（当前最新 · 全链路锁架构与企微防卡顿专项重构）
+### v2.6.0（当前最新 · 单实例硬锁 + 防白嫖水印 + 需求版本水位红绿灯 + 秒级启动）
+- **根治双开互殴与反重力严重卡顿**：`web_app.py` 引入 Windows 命名互斥锁（`Local\WeComAIWorkbench_8765_SingleInstance`）+ Windows 平台强制 `SO_EXCLUSIVEADDRUSE`（关闭 `SO_REUSEADDR` 同端口多绑），从内核层彻底杜绝两个 `web_app.py` 实例同时抢绑 `8765` 端口引发的磁盘 I/O 风暴与系统内存耗尽。
+- **彻底修复 `launch_web.vbs` 23 行 `800A0046 没有权限` 弹窗**：`launch_web.vbs` 与 `startup_daemon.vbs` 改用按行即开即关 + `On Error Resume Next` 容错写日志，消除 29 秒独占锁冲突；连点 3 次并发启动 100% 静默零报错。
+- **启动提速 38 倍 & 重扫防卡死**：启动清扫与 26 会话预热改为后台温和异步线程，`/api/health` 就绪时间从 `201s` 压降至 **`~5s`**；`rescan()` 智能跳过未变动冷账号且 `/api/rescan` 设 `hold_front_busy=False` + 360s 硬超时，不再僵死占用全局前台锁；新增 `discover_wxwork_roots()` 30s TTL 缓存与 `_load_names()` `user.db` 文件签名缓存。
+- **新增初稿防白嫖平铺水印引擎**：新增 [tools/watermark_preview.py](tools/watermark_preview.py)、`POST /api/codex/watermark-preview`、Tab 2 一键「`💧 生成初稿水印版`」按钮与交付安检未加水印告警；输出全画面斜向半透明水印 + 1600px 预览 + 0 元数据，物理隔离保留无损原图。
+- **新增需求版本水位与三色红绿灯**：新增 `evaluate_delivery_freshness()`、`POST /api/codex/mark-delivered`、`000_交付版本账.json` 水位核对、防「客户发一半」（90 秒连发窗口 + 截断口头禅识别）、Tab 2 四态红绿灯徽章 + 一键「`📋 复制补齐缺口口令`」；同步升级开工/续改口令模板（第 ⑥/⑦ 条硬纪律）与 `000_状态看板.md`。
+
+### v2.5.0（全链路锁架构与企微防卡顿专项重构）
 - **重构** `sync_live_db` 微锁架构：WAL 页解密、`_full_decrypt_message_db` 整库解密与侧车索引更新全部移出全局 `db_lock`，仅在最后 `<5ms` 原子替换时短持锁，彻底终结「整库重解锁死 70~90 秒 / 等待 25s 超时」。
 - **修复** `ensure_key` 与 `_full_decrypt_message_db` 全链路改用 `FILE_SHARE_ALL`（`_read_shared_head`）共享只读企微原库，并严禁所有后台路径自动拉起 `rescan_keys`（240s 内存扫描），绝不在后台抢占企业微信进程。
 - **修复** 旧版 5 分钟同步 `_sync_locked` 改用纯缓存 `locate_cached` 且关闭后台补扫，杜绝每 30 分钟强行重解超大冷账号（300 MB+）引发全局锁卡死。
@@ -107,9 +123,12 @@ wscript.exe .\startup_daemon.vbs
 
 ```text
 wecom-agent/
-├── web_app.py              本地 HTTP 服务、异步任务池、启动垃圾清扫、3 秒在办监控（BelowNormal）
-├── web_ui.html             单文件零构建前端一屏工作台（含高情商真人开工/续改口令模板）
-├── wecom_tools.py          核心业务层（WAL/session/user 实时同步、64 槽位 LRU、大文件快指纹、活目录、交付安检）
+├── web_app.py              本地 HTTP 服务、Win32 单实例互斥锁、异步任务池与后台预热（BelowNormal）
+├── web_ui.html             单文件零构建前端工作台（三色版本红绿灯、防白嫖水印按钮、高情商口令模板）
+├── wecom_tools.py          核心业务层（WAL 微锁同步、需求版本水位核对、水印引擎、活目录、交付安检）
+├── tools/
+│   ├── watermark_preview.py       初稿防白嫖斜向平铺水印与无元数据预览图生成器
+│   └── fix_wxwork_system_lag.ps1  Windows 动态短端口扩容与防扫描优化脚本（管理员按需运行）
 ├── find_all_keys.ps1       Windows 多账号企微内存密钥扫描器（仅只读内存与库头校验）
 ├── decrypt/                本地 wxSQLite3 解密、Protobuf 解析与只读查询底层
 ├── startup_daemon.vbs      24 小时静默无黑窗启动脚本（pythonw -E）

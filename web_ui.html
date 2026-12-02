@@ -381,6 +381,18 @@ body{display:flex;flex-direction:column}
 .sortsel{padding:4px 9px;border:1px solid var(--border);border-radius:999px;
   font-size:12px;background:#fff;font-family:inherit;margin-left:6px;
   cursor:pointer;color:var(--text)}
+.freshbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:5px}
+.freshpill{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;
+  font-size:11px;font-weight:700;line-height:1.4;border:1px solid #cbd5e1;background:#f8fafc;color:#475569}
+.freshpill.st-fresh{background:#ecfdf5;border-color:#86efac;color:#15803d}
+.freshpill.st-behind{background:#fff7ed;border-color:#fdba74;color:#c2410c}
+.freshpill.st-half_sent{background:#fefce8;border-color:#fde047;color:#854d0e}
+.freshpill.st-none{background:#f8fafc;border-color:#e2e8f0;color:#64748b}
+.gapbtn{border:1px solid #f97316;background:#ffedd5;color:#9a3412;border-radius:999px;
+  padding:2px 9px;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit}
+.gapbtn:hover{background:#fed7aa;color:#7c2d12}
+.audit-warn{margin-top:6px;padding:7px 10px;border-radius:8px;background:#fefce8;
+  border:1px solid #fde047;color:#854d0e;font-size:11.5px;line-height:1.5}
 </style>
 </head>
 <body>
@@ -933,6 +945,11 @@ const CODEX_START_PROMPT = `【开工指令模板开始】
 ③ 清洗元数据与文件头：生成 3D 文件（OBJ/STL/3MF/STEP/FBX/GLB）、Office 文档、PDF 或图片（PNG/JPG）时，必须清除文件头注释、EXIF/PNG-tEXt 和 Author/Creator/Producer 属性里的 Python、trimesh、OpenSCAD、Blender Python、Pillow、Matplotlib、Tripo、Meshy、Codex、AI 等一切机器痕迹。
 ④ 展示图与作品彻底去「一眼 AI」痕迹：初稿/改稿预览图直接输出 2~4 张干净独立单图（正/侧/背/特写），严禁用 Pillow/Matplotlib 拼白底多宫格加黑体标题、印居中黑点「·」或数学符号「≤」、画蓝点圆角气泡标注卡或底部论文说明条、露出生硬纯白平板地板；白模/手办统一用 Blender/ZBrush 雕塑灰 MatCap 或柔和三点光 + 明显凹缝 AO + 渐变灰背景，拆件只用分件纯色着色（Polygroup）或简易爆炸图；建筑/室内图杜绝 AI 乱码招牌、畸变栏杆与塑料油光；模型必须分体独立建模、接缝硬边利落无融蜡粘连，打印件底面落平、水密流形、壁厚与插口规范。
 ⑤ 交稿前 4 项「老板视角」强制安检：放进 交付给客户/ 和输出回答前必须逐项自查：① 预览图零白框拼图/黑体标题/·/≤/圆角标注卡/生硬白地板；② 模型拉近无融蜡粘连、乱码字或发肉糊边；③ 文件名/内部节点名/元数据零脚本或 AI 工具名；④ 客户话术满足下方高情商「您」字硬红线。任一项不通过立刻返工重出，绝不带病交稿。
+⑥ 初稿防白嫖水印与源文件锁定（未定稿绝不发净图/源文件）：初稿与返修过图阶段（客户尚未明确说「定稿/可以了出终稿/确认收货」），无水印高清原图必须隔离保存在 交付给客户/_原图无水印_定稿后发/，发群审稿图必须调用 watermark_preview.py 生成斜向平铺半透明水印样稿输出到 交付给客户/第X期_名称_初稿_样稿带水印/（长边≤1600px、去 EXIF、默认文案「样稿预览 · 仅限核对 · 定稿交付无水印原图」），且严禁外发 .fbx/.blend/.step/.stl/.obj/.psd 源文件；发图话术自然补一句「图上先带了核对水印，您确认这版定稿后我马上发无水印高清图和源文件给您」，待客户明确确认定稿/收货后再解锁发无水印原图与源文件。
+⑦ 需求水位快照 + 防「客户发一半」+ 完工前硬复核（杜绝交出半截旧版）：
+   - 开工锚定与防发一半：开工前先核对 000_状态看板.md 的「成品版本状态」与最新客户消息时间；若命中「客户疑似未发完」（刚发图未附文字、末条含「还有/稍等/再发几张」、或距末条不足 90 秒），先提醒我并给 1 句高情商确认气泡（如「收到这几张图了，请问还有其他角度或细节要一起补充吗，发齐了我统一帮您深化」），避免抢跑做半截需求；
+   - 完工前强制复核：准备交稿前必须再次读取 000_状态看板.md 与 000_最新变化.md，比对「当前最新客户消息时间」与「开工时记录时间」——若干活期间客户又补发了新要求，严禁宣称已完成最新版，必须在回答首行亮出「🚨 制作期间客户补发 N 条新要求！本版仅覆盖至 HH:MM，尚未包含后续新增」并单列未覆盖明细问我是否立刻增量补齐；
+   - 交付自动盖章：每版成品落地时，自动在项目根目录写入/更新 000_交付版本账.json（记 stage、phase、covered_msg_time、covered_att_no、delivered_at、delivery_subdir、watermarked，严禁放入 交付给客户/），且成品子目录名带覆盖时间后缀（如 第2期_A区方案_覆盖至1202-1116_样稿带水印），让工作台与我 0.5 秒一眼看出是不是最新一版。
 【发给客户的高情商真人分段话术规范】
 每次交初稿、交改稿或需向客户确认细节时，先做内部「潜台词穿透 3 问」（① 客户嘴上挑什么 ② 心里真正在意或担心什么 ③ 这版最想先看到哪 1~2 颗定心丸），再把定心丸融进最后附上的「真人分段话术」中，严守以下硬红线：
 - 客户信息与老板信息严格分层（严禁报菜名）：手册页码、型号编号、毫米参数、渲染工艺明细只写在给老板看的内部复盘里；发进客户群的话术只说「看图一眼能感受到的变化与氛围亮点」，绝不背一长串页码型号（除非客户明确追问「用的是哪一款」），需要时仅补半句「具体型号页码我都记好了，您要核对随时发您」。
@@ -985,6 +1002,11 @@ const CODEX_RESUME_PROMPT = `【续改口令模板开始】
 ③ 清洗元数据与文件头：生成 3D 文件（OBJ/STL/3MF/STEP/FBX/GLB）、Office 文档、PDF 或图片（PNG/JPG）时，必须清除文件头注释、EXIF/PNG-tEXt 和 Author/Creator/Producer 属性里的 Python、trimesh、OpenSCAD、Blender Python、Pillow、Matplotlib、Tripo、Meshy、Codex、AI 等一切机器痕迹。
 ④ 展示图与作品彻底去「一眼 AI」痕迹：初稿/改稿预览图直接输出 2~4 张干净独立单图（正/侧/背/特写），严禁用 Pillow/Matplotlib 拼白底多宫格加黑体标题、印居中黑点「·」或数学符号「≤」、画蓝点圆角气泡标注卡或底部论文说明条、露出生硬纯白平板地板；白模/手办统一用 Blender/ZBrush 雕塑灰 MatCap 或柔和三点光 + 明显凹缝 AO + 渐变灰背景，拆件只用分件纯色着色（Polygroup）或简易爆炸图；建筑/室内图杜绝 AI 乱码招牌、畸变栏杆与塑料油光；模型必须分体独立建模、接缝硬边利落无融蜡粘连，打印件底面落平、水密流形、壁厚与插口规范。
 ⑤ 交稿前 4 项「老板视角」强制安检：放进 交付给客户/ 和输出回答前必须逐项自查：① 预览图零白框拼图/黑体标题/·/≤/圆角标注卡/生硬白地板；② 模型拉近无融蜡粘连、乱码字或发肉糊边；③ 文件名/内部节点名/元数据零脚本或 AI 工具名；④ 客户话术满足下方高情商「您」字硬红线。任一项不通过立刻返工重出，绝不带病交稿。
+⑥ 初稿防白嫖水印与源文件锁定（未定稿绝不发净图/源文件）：初稿与返修过图阶段（客户尚未明确说「定稿/可以了出终稿/确认收货」），无水印高清原图必须隔离保存在 交付给客户/_原图无水印_定稿后发/，发群审稿图必须调用 watermark_preview.py 生成斜向平铺半透明水印样稿输出到 交付给客户/第X期_名称_初稿_样稿带水印/（长边≤1600px、去 EXIF、默认文案「样稿预览 · 仅限核对 · 定稿交付无水印原图」），且严禁外发 .fbx/.blend/.step/.stl/.obj/.psd 源文件；发图话术自然补一句「图上先带了核对水印，您确认这版定稿后我马上发无水印高清图和源文件给您」，待客户明确确认定稿/收货后再解锁发无水印原图与源文件。
+⑦ 需求水位快照 + 防「客户发一半」+ 完工前硬复核（杜绝交出半截旧版）：
+   - 开工锚定与防发一半：开工前先核对 000_状态看板.md 的「成品版本状态」与最新客户消息时间；若命中「客户疑似未发完」（刚发图未附文字、末条含「还有/稍等/再发几张」、或距末条不足 90 秒），先提醒我并给 1 句高情商确认气泡（如「收到这几张图了，请问还有其他角度或细节要一起补充吗，发齐了我统一帮您深化」），避免抢跑做半截需求；
+   - 完工前强制复核：准备交稿前必须再次读取 000_状态看板.md 与 000_最新变化.md，比对「当前最新客户消息时间」与「开工时记录时间」——若干活期间客户又补发了新要求，严禁宣称已完成最新版，必须在回答首行亮出「🚨 制作期间客户补发 N 条新要求！本版仅覆盖至 HH:MM，尚未包含后续新增」并单列未覆盖明细问我是否立刻增量补齐；
+   - 交付自动盖章：每版成品落地时，自动在项目根目录写入/更新 000_交付版本账.json（记 stage、phase、covered_msg_time、covered_att_no、delivered_at、delivery_subdir、watermarked，严禁放入 交付给客户/），且成品子目录名带覆盖时间后缀（如 第2期_A区方案_覆盖至1202-1116_样稿带水印），让工作台与我 0.5 秒一眼看出是不是最新一版。
 【发给客户的高情商真人分段话术规范】
 每次交初稿、交改稿或需向客户确认细节时，先做内部「潜台词穿透 3 问」（① 客户嘴上挑什么 ② 心里真正在意或担心什么 ③ 这版最想先看到哪 1~2 颗定心丸），再把定心丸融进最后附上的「真人分段话术」中，严守以下硬红线：
 - 客户信息与老板信息严格分层（严禁报菜名）：手册页码、型号编号、毫米参数、渲染工艺明细只写在给老板看的内部复盘里；发进客户群的话术只说「看图一眼能感受到的变化与氛围亮点」，绝不背一长串页码型号（除非客户明确追问「用的是哪一款」），需要时仅补半句「具体型号页码我都记好了，您要核对随时发您」。
@@ -1180,6 +1202,16 @@ function renderCodexList(d){
     }else if(liveTaskHtml){
       stageBarHtml=`<div class="stagebar">${liveTaskHtml}</div>`;
     }
+    const fr=p.delivery_freshness||{};
+    const frState=String(fr.state||'none');
+    const frLabel=String(fr.label||'');
+    const frTip=(fr.uncovered_items&&fr.uncovered_items.length)
+      ? ('未覆盖客户消息：\n'+fr.uncovered_items.map(u=>`[${u.time}] ${u.sender}: ${u.body}`).join('\n'))
+      : (fr.half_sent_reason||frLabel);
+    const freshBarHtml=frLabel?`<div class="freshbar">
+      <span class="freshpill st-${esc(frState)}" title="${esc(frTip)}">${esc(frLabel)}</span>
+      ${frState==='behind'?`<button type="button" class="gapbtn" data-act="copy-gap" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}" title="精准只补齐客户新增的这几条要求，不推翻已做好的部分">📋 复制补齐缺口口令</button>`:''}
+    </div>`:'';
     return `
     <div class="scope ${unsent?'card-unsent':''}" style="margin-top:10px;background:#f8fafc">
       <div class="row" style="justify-content:space-between;align-items:flex-start">
@@ -1193,6 +1225,7 @@ function renderCodexList(d){
             ${unsent?`<button type="button" class="unsentbadge clickable" data-act="mark-sent" data-id="${esc(p.id)}" data-count="${Number(p.stats&&p.stats.messages)||0}" title="点此标记已同步给 AI，一键清零红点">🔴 有 ${unsent} 条新消息未发 AI</button>`:''}
           </div>
           ${stageBarHtml}
+          ${freshBarHtml}
           ${scopeBarHtml}
           ${p.latest_preview?`<div class="previewline">💬 最新：${esc(p.latest_preview)}</div>`:''}
           ${isLocked?`<div class="locktag">${hasGroup?'🔒 客服私聊已锁定（防串新单） · 仅追群聊增量':'🔒 纯私聊已锁定（点上方客服标签 🔒 可恢复 3 秒自动追新）'}</div>`:''}
@@ -1211,8 +1244,10 @@ function renderCodexList(d){
           <details class="moremenu">
             <summary class="btn ghost">··· 更多</summary>
             <div class="morepop">
-              <button class="moreitem" data-act="copy" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}">一键复制目录路径</button>
+              <button class="moreitem" data-act="watermark-preview" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">💧 生成初稿水印版</button>
+              <button class="moreitem" data-act="mark-delivered" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">✅ 标记成品已是最新</button>
               <button class="moreitem" data-act="audit-delivery" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">交付安检 / 打包</button>
+              <button class="moreitem" data-act="copy" data-id="${esc(p.id)}" data-folder="${esc(p.folder)}">一键复制目录路径</button>
               <button class="moreitem" data-act="add-scope" data-id="${esc(p.id)}" data-name="${esc(p.alias_note||p.name)}">+ 追加会话</button>
               <button class="moreitem" data-act="transfer" data-id="${esc(p.id)}" data-target="${other}" data-name="${esc(p.name)}">${otherLabel}</button>
               <button class="moreitem danger" data-act="stop" data-id="${esc(p.id)}">停止并移出</button>
@@ -1256,10 +1291,15 @@ function renderDeliveryAuditModal(data){
   }
   const cleanedNote=(data.cleaned_files&&data.cleaned_files.length)
     ? ` · 已无损清洗 ${data.cleaned_files.length} 个文件`:'';
+  const leakWarns=Array.isArray(data.draft_leak_warnings)?data.draft_leak_warnings:[];
+  const leakHtml=leakWarns.length
+    ? `<div class="audit-warn">🛡️ <b>初稿防白嫖提醒：</b><br>${leakWarns.map(w=>'· '+esc(w)).join('<br>')}</div>`
+    : '';
   if(sumEl){
-    sumEl.innerHTML=data.all_clean
+    sumEl.innerHTML=(data.all_clean
       ? `<b style="color:#15803d">✅ 全部绿灯（共 ${data.total_files} 个文件，0 处机器/AI 痕迹）${esc(cleanedNote)}</b>`
-      : `<b style="color:#b91c1c">⚠️ 发现 ${data.issue_files} / ${data.total_files} 个文件存在隐患${esc(cleanedNote)}</b>`;
+      : `<b style="color:#b91c1c">⚠️ 发现 ${data.issue_files} / ${data.total_files} 个文件存在隐患${esc(cleanedNote)}</b>`)
+      + leakHtml;
   }
   if(cleanBtn) cleanBtn.disabled=!(Number(data.cleanable_count)>0);
   if(packBtn) packBtn.disabled=!(Number(data.total_files)>0);
@@ -1339,6 +1379,33 @@ async function codexAction(btn){
     }
     if(act==='copy-resume'){
       await quickSyncThenCopy(btn, CODEX_RESUME_PROMPT, '续改口令'); return;
+    }
+    if(act==='copy-gap'){
+      const proj=((S.lastCodexStatus&&S.lastCodexStatus.projects)||[]).find(x=>x.id===id)||{};
+      const fr=proj.delivery_freshness||{};
+      const items=Array.isArray(fr.uncovered_items)?fr.uncovered_items:[];
+      const gapLines=items.length
+        ? items.map((u,i)=>`  ${i+1}. [${u.time}] ${u.sender}：${u.body}${u.atts&&u.atts.length?'（附件 '+u.atts.join('、')+'）':''}`).join('\n')
+        : '  （请对比 000_最新变化.md 与 000_chat.md 末尾新增客户消息）';
+      const cov=fr.covered_short||'上一版成品';
+      const gapHeader=`【增量补齐缺口指令】当前 交付给客户/ 成品仅覆盖到 ${cov}，此后客户又新增了 ${fr.uncovered_count||items.length} 条要求（含 ${fr.uncovered_images||0} 张新图）：\n`
+        + gapLines + '\n'
+        + '请严格只针对以上新增要求做精准增量补齐，绝不推翻或破坏已合格部分；初稿/返修预览图请用 watermark_preview.py 加防白嫖水印后再放进带水印目录，交稿前重查 000_状态看板.md 防中途又插新消息，并自动更新 000_交付版本账.json 盖章！\n\n';
+      await quickSyncThenCopy(btn, gapHeader + CODEX_RESUME_PROMPT, '补齐缺口口令'); return;
+    }
+    if(act==='watermark-preview'){
+      const defText='样稿预览 · 仅限核对 · 定稿交付无水印原图';
+      const wmText=prompt('请输入初稿防白嫖平铺水印文案（原图 100% 不动，水印图独立输出到 交付给客户/初稿_样稿带水印/）：', defText);
+      if(wmText===null) return;
+      setMsg('正在给初稿预览图批量生成防白嫖水印…');
+      const r=await api('/api/codex/watermark-preview',{id,text:wmText.trim()||defText,open_explorer:true},30000);
+      setMsg(`已生成 ${r.count} 张防白嫖水印样稿 -> 交付给客户/${r.out_subdir}/（原图零改动）`);
+      await codexStatus(); return;
+    }
+    if(act==='mark-delivered'){
+      const r=await api('/api/codex/mark-delivered',{id},10000);
+      setMsg('已更新 000_交付版本账.json，当前成品已盖章对齐至最新客户消息水位');
+      await codexStatus(); return;
     }
     if(act==='audit-delivery'){
       await openDeliveryAuditModal(id, false); return;

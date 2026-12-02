@@ -346,8 +346,19 @@ def sandbox_root_from_ini():
     return root
 
 
-def discover_wxwork_roots(cfg=None):
+_WXWORK_ROOTS_CACHE = {"key": None, "at": 0.0, "data": []}
+
+
+def discover_wxwork_roots(cfg=None, ttl=30.0):
     """发现宿主机原版 + 所有 Sandboxie 沙盒里的 WXWork 根，返回 [{root, source, box}]。"""
+    host_key = str(wxwork_root(cfg)) if cfg else ""
+    sandbox_root = sandbox_root_from_ini()
+    cache_key = (host_key, str(sandbox_root))
+    now = time.monotonic()
+    if (ttl > 0 and _WXWORK_ROOTS_CACHE["key"] == cache_key
+            and _WXWORK_ROOTS_CACHE["data"]
+            and now - _WXWORK_ROOTS_CACHE["at"] < ttl):
+        return [dict(item) for item in _WXWORK_ROOTS_CACHE["data"]]
     found, seen = [], set()
 
     def add(root, source, box=""):
@@ -367,9 +378,10 @@ def discover_wxwork_roots(cfg=None):
 
     if cfg:
         add(wxwork_root(cfg), "宿主机")
-    sandbox_root = sandbox_root_from_ini()
     try:
         if not sandbox_root.is_dir():
+            if found:
+                _WXWORK_ROOTS_CACHE.update({"key": cache_key, "at": now, "data": [dict(x) for x in found]})
             return found
         for user_dir in sandbox_root.iterdir():
             if not user_dir.is_dir():
@@ -387,6 +399,8 @@ def discover_wxwork_roots(cfg=None):
                             add(profile / "Documents" / "WXWork", label, box_dir.name)
     except OSError:
         pass
+    if found:
+        _WXWORK_ROOTS_CACHE.update({"key": cache_key, "at": now, "data": [dict(x) for x in found]})
     return found
 
 
@@ -1535,11 +1549,23 @@ def _ensure_message_index(acc, cfg=None, force_rebuild=False, allow_repair=True)
             _clean_sqlite_sidecars(tmp)
 
 
+_NAMES_CACHE = {}
+_NAMES_CACHE_LOCK = threading.Lock()
+
+
 def _load_names(acc):
-    users = {}
     path = Path(acc["decrypted_dir"]) / "user.db"
-    if not path.exists():
-        return users
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    key = str(path).casefold()
+    sig = (st.st_size, st.st_mtime_ns)
+    with _NAMES_CACHE_LOCK:
+        hit = _NAMES_CACHE.get(key)
+        if hit and hit[0] == sig:
+            return dict(hit[1])
+    users = {}
     con = connect_readonly(path, immutable=True)
     try:
         for row in con.execute("SELECT id, name FROM user_table"):
@@ -1553,7 +1579,11 @@ def _load_names(acc):
             pass
     finally:
         con.close()
-    return users
+    with _NAMES_CACHE_LOCK:
+        if len(_NAMES_CACHE) >= 32:
+            _NAMES_CACHE.pop(next(iter(_NAMES_CACHE)), None)
+        _NAMES_CACHE[key] = (sig, users)
+    return dict(users)
 
 
 def _rows_via_sidecar(acc, db, cid, descending=False, limit=None,
@@ -6728,9 +6758,15 @@ def sync_status():
 
 
 def rescan(progress=None):
-    """界面「重新扫描企微账号与密钥」：重扫内存 → 补账号 → 原位刷新会话（绝不先删缓存致列表归零）。"""
+    """界面「重新扫描企微账号与密钥」：重扫内存 → 补账号 → 仅刷新新增/密钥变化/有新写入账号。
+
+    v2.6.0 防卡死重构：
+    - 不再对全部 12 个冷账号盲跑 refresh(force=True)（原逻辑每个冷库耗时 35~60s，叠加 200s 扫内存
+      会超时 240s 并僵尸锁死 front_busy 长达 10 分钟）；
+    - 仅刷新新增账号、密钥变化账号、尚无 conv 缓存账号、或源库比缓存更新的账号，通常 <10s 完成。
+    """
     cfg = load_config()
-    before = {a["id"] for a in cfg["accounts"]}
+    before_keys = {a["id"]: str(a.get("key") or "") for a in cfg["accounts"]}
     scan_out, scan_err = "", ""
     try:
         proc = subprocess.run(
@@ -6751,13 +6787,37 @@ def rescan(progress=None):
     cfg = load_config()
     sync_accounts_from_keys(cfg, keys)
     cfg = load_config()
-    added = [a["id"] for a in cfg["accounts"] if a["id"] not in before]
-    # 绝不先删除 CACHE/conv_*.json：保留既有会话缓存，逐账号原位原子刷新（未变化账号毫秒复用），
-    # 防止重扫期间前端静默轮询读到空列表把侧边栏清空成「企业 (0)」。
+    added = [a["id"] for a in cfg["accounts"] if a["id"] not in before_keys]
+
+    def _needs_refresh_after_rescan(acc):
+        aid = acc["id"]
+        if aid in added:
+            return True
+        if str(acc.get("key") or "") != before_keys.get(aid, ""):
+            return True
+        cfile = CACHE / f"conv_{aid}.json"
+        if not cfile.is_file():
+            return True
+        try:
+            c_mtime = cfile.stat().st_mtime
+            ddir = Path(acc["data_dir"])
+            for fn in ("message.db", "message.db-wal", "session.db", "session.db-wal"):
+                p = ddir / fn
+                if p.is_file() and p.stat().st_mtime > c_mtime + 2.0:
+                    return True
+        except OSError:
+            return False
+        return False
+
+    targets = [acc for acc in cfg["accounts"] if _needs_refresh_after_rescan(acc)]
+    skipped_cold = len(cfg["accounts"]) - len(targets)
     if callable(progress):
-        progress(f"密钥扫描结束（解锁 {len(keys)} 把，新增 {len(added)} 个账号），正在原位刷新 {len(cfg['accounts'])} 个账号会话…")
+        progress(
+            f"密钥扫描结束（解锁 {len(keys)} 把，新增 {len(added)} 个账号），"
+            f"仅原位刷新 {len(targets)} 个有变化账号（跳过 {skipped_cold} 个未变化冷账号）…"
+        )
     refreshed, errors = [], []
-    for acc in cfg["accounts"]:
+    for acc in targets:
         try:
             refreshed.append({"account": acc["id"],
                               "conversations": len(refresh(acc, cfg, force=True)["conversations"])})
@@ -6769,7 +6829,7 @@ def rescan(progress=None):
     if scan_err:
         scan_lines.append("扫描提示: " + scan_err[:200])
     return {"added": added, "keys": sorted(keys.keys()), "scan_lines": scan_lines[:20],
-            "refreshed": refreshed, "errors": errors,
+            "refreshed": refreshed, "skipped_cold": skipped_cold, "errors": errors,
             "scan_limited": "SCAN_LIMITED" in scan_out, "scan_stderr": scan_err}
 
 
@@ -7999,6 +8059,359 @@ def _extract_recent_human_messages(result=None, folder=None, limit=5):
     return []
 
 
+_HALF_SENT_RE = re.compile(
+    r"(还有|稍等|等下|等会|再发几张|再发几个|再发你|先发这|还在整理|别急|"
+    r"马上发|待会发|先看这|还没发完|继续发|一会发|马上补|等我发|还有几张)"
+)
+_CHAT_MSG_HDR_RE = re.compile(
+    r"^## \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.+?) · \[(.+?)\](?:\s+\[来源:.*\])?$"
+)
+_CHAT_ATT_RE = re.compile(r"\[(?:附件|同附件)\s+(\d{3})\s*->\s*([^\]]+)\]")
+_FRESHNESS_CACHE = {}
+_FRESHNESS_LOCK = threading.Lock()
+_DELIVERY_LEDGER_NAME = "000_交付版本账.json"
+
+
+def _parse_ts_str(text):
+    s = str(text or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return time.mktime(time.strptime(s, fmt))
+        except (ValueError, TypeError):
+            continue
+    return 0.0
+
+
+def _delivery_dir_summary(delivery_dir: Path):
+    """快速扫描 交付给客户/ 最新成品文件 mtime、文件总数与是否含水印样稿。"""
+    if not delivery_dir.is_dir():
+        return 0.0, 0, False, ""
+    latest_mt = 0.0
+    latest_rel = ""
+    count = 0
+    has_wm = False
+    try:
+        for fp in delivery_dir.rglob("*"):
+            if not fp.is_file():
+                continue
+            low = fp.name.lower()
+            if low in _DELIVERY_SKIP_NAMES or low.startswith("."):
+                continue
+            try:
+                mt = fp.stat().st_mtime
+            except OSError:
+                continue
+            count += 1
+            rel = str(fp.relative_to(delivery_dir)).replace("\\", "/")
+            if any(tok in rel for tok in ("_样稿带水印", "_带水印", "_样稿预览")):
+                has_wm = True
+            if mt > latest_mt:
+                latest_mt = mt
+                latest_rel = rel
+    except OSError:
+        pass
+    return latest_mt, count, has_wm, latest_rel
+
+
+def _parse_chat_tail_messages(chat_path: Path, tail_bytes=65536):
+    """毫秒级解析 000_chat.md 尾部真人消息列表（时间正序），供版本新鲜度比对。"""
+    if not chat_path.is_file():
+        return []
+    try:
+        sz = chat_path.stat().st_size
+        with chat_path.open("rb") as fh:
+            if sz > tail_bytes:
+                fh.seek(sz - tail_bytes)
+            raw = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+    lines = raw.splitlines()
+    msgs = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = _CHAT_MSG_HDR_RE.match(lines[i].strip())
+        if not m:
+            i += 1
+            continue
+        t_str, sender, kind = m.group(1), m.group(2).strip(), m.group(3).strip()
+        i += 1
+        body_parts, atts = [], []
+        while i < n:
+            ln = lines[i].strip()
+            if _CHAT_MSG_HDR_RE.match(ln):
+                break
+            if ln == "---":
+                i += 1
+                break
+            if ln:
+                am = _CHAT_ATT_RE.search(ln)
+                if am:
+                    atts.append((am.group(1), am.group(2).strip()))
+                elif not ln.startswith(("[已用清晰预览图兜底", "[⚠️ 仅为 210px", "> 视频时长")):
+                    body_parts.append(ln)
+            i += 1
+        if "系统" in kind:
+            continue
+        body = " ".join(body_parts).strip()
+        if body.startswith("[类型 ct=") or "系统/内部消息" in body:
+            continue
+        is_img = ("图片" in kind) or any(
+            Path(fn).suffix.lower() in IMAGE_EXTENSIONS for _, fn in atts
+        )
+        msgs.append({
+            "time": t_str,
+            "short_time": t_str[5:16],
+            "ts": _parse_ts_str(t_str),
+            "sender": sender,
+            "kind": kind,
+            "body": body[:180],
+            "atts": atts,
+            "last_att_no": (atts[-1][0] if atts else ""),
+            "is_img": is_img,
+        })
+    return msgs
+
+
+def _self_names_for_project(project, cfg=None):
+    names = set()
+    cfg = cfg or {}
+    acc_ids = set(project.get("accounts") or [])
+    for entry in _codex_scope_entries(project.get("scope")):
+        if entry.get("account"):
+            acc_ids.add(str(entry["account"]))
+    for acc in (cfg.get("accounts") or []):
+        if str(acc.get("id")) in acc_ids:
+            try:
+                sn = str(_resolve_account_corp_info(acc).get("self_name") or "").strip()
+                if sn:
+                    names.add(sn)
+            except Exception:
+                pass
+    return names
+
+
+def evaluate_delivery_freshness(project, cfg=None, folder=None):
+    """对比「最新客户有效要求」与「000_交付版本账.json / 交付给客户/ 最新成品」，返回版本新鲜度三色灯。
+
+    状态取值：
+    - fresh     (🟢): 成品已覆盖至最新客户要求，可放心发群
+    - behind    (🟠): 成品落地后客户又发了新要求/新图，需增量补齐（附精确未覆盖明细）
+    - half_sent (🟡): 客户疑似还在连发未说完（距末条 <90s / 含「稍等还有」等词 / 纯发图未说明）
+    - none      (⚪): 尚无成品落地
+    """
+    target_dir = Path(folder or project.get("folder") or "")
+    if not str(target_dir) or not target_dir.is_dir():
+        return {"state": "none", "label": "待首次交付", "uncovered_count": 0, "uncovered_images": 0,
+                "client_half_sent": False, "half_sent_reason": "", "uncovered_items": []}
+
+    chat_path = target_dir / "000_chat.md"
+    ledger_path = target_dir / _DELIVERY_LEDGER_NAME
+    delivery_dir = target_dir / "交付给客户"
+    del_mt, del_cnt, has_wm, latest_rel = _delivery_dir_summary(delivery_dir)
+    cache_key = (
+        str(target_dir),
+        _stat_sig(chat_path),
+        _stat_sig(ledger_path),
+        round(del_mt, 1),
+        del_cnt,
+    )
+    cached_base = None
+    with _FRESHNESS_LOCK:
+        hit = _FRESHNESS_CACHE.get(str(target_dir))
+        if hit is not None and hit[0] == cache_key:
+            cached_base = dict(hit[1])
+
+    if cached_base is None:
+        msgs = _parse_chat_tail_messages(chat_path)
+        self_names = _self_names_for_project(project, cfg)
+        client_msgs = [m for m in msgs if m["sender"] not in self_names]
+        if not client_msgs and msgs:
+            client_msgs = msgs  # 若无法识别自己名字则退回全体真人消息
+
+        latest_client = client_msgs[-1] if client_msgs else None
+        latest_att = ""
+        for m in reversed(msgs):
+            if m.get("last_att_no"):
+                latest_att = m["last_att_no"]
+                break
+
+        ledger = None
+        if ledger_path.is_file():
+            try:
+                raw_l = json.loads(ledger_path.read_text(encoding="utf-8"))
+                if isinstance(raw_l, dict):
+                    ledger = raw_l.get("latest_delivery") if isinstance(raw_l.get("latest_delivery"), dict) else raw_l
+            except (OSError, ValueError):
+                ledger = None
+
+        covered_ts = 0.0
+        covered_time = ""
+        covered_att = ""
+        covered_stage = ""
+        covered_source = "none"
+        watermarked = has_wm
+        delivery_subdir = ""
+        if ledger:
+            covered_time = str(ledger.get("covered_msg_time") or ledger.get("delivered_at") or "").strip()
+            covered_ts = _parse_ts_str(covered_time)
+            if not covered_ts and ledger.get("delivered_at"):
+                covered_ts = _parse_ts_str(ledger.get("delivered_at"))
+            covered_att = str(ledger.get("covered_att_no") or "").strip()
+            covered_stage = str(ledger.get("stage") or "").strip()
+            delivery_subdir = str(ledger.get("delivery_subdir") or "").strip()
+            if "watermarked" in ledger:
+                watermarked = bool(ledger.get("watermarked"))
+            covered_source = "ledger"
+        if del_mt > covered_ts and del_cnt > 0:
+            # 文件夹里有比账本更新的成品时，按实际最新成品时间兜底（防 AI 忘写账本误报红灯）
+            covered_ts = del_mt
+            covered_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(del_mt))
+            covered_source = "delivery_mtime" if covered_source == "none" else "ledger+mtime"
+
+        uncovered = []
+        if covered_ts > 0 and client_msgs:
+            for cm in client_msgs:
+                if cm["ts"] > covered_ts + 5.0:
+                    uncovered.append(cm)
+        uncovered_imgs = sum(1 for u in uncovered if u.get("is_img"))
+
+        # 检测「客户发一半」文字与纯图信号（时间距今 <90s 在缓存外实时评估）
+        half_reason_static = ""
+        if latest_client is not None:
+            b = latest_client.get("body") or ""
+            m_half = _HALF_SENT_RE.search(b)
+            if m_half:
+                half_reason_static = f"末条含「{m_half.group(1)}」疑似未发完"
+            elif (latest_client.get("is_img")
+                  and (not b or b.startswith("[图片]") or len(b) <= 4)):
+                half_reason_static = "客户刚发图片尚未附文字说明"
+
+        cached_base = {
+            "has_delivery": bool(covered_ts > 0),
+            "covered_source": covered_source,
+            "covered_ts": covered_ts,
+            "covered_time": covered_time,
+            "covered_short": covered_time[5:16] if len(covered_time) >= 16 else covered_time,
+            "covered_att_no": covered_att,
+            "covered_stage": covered_stage,
+            "delivery_subdir": delivery_subdir,
+            "delivery_files": del_cnt,
+            "latest_delivery_rel": latest_rel,
+            "watermarked": watermarked,
+            "latest_client_time": latest_client["time"] if latest_client else "",
+            "latest_client_short": latest_client["short_time"] if latest_client else "",
+            "latest_client_ts": latest_client["ts"] if latest_client else 0.0,
+            "latest_client_sender": latest_client["sender"] if latest_client else "",
+            "latest_att_no": latest_att,
+            "uncovered_count": len(uncovered),
+            "uncovered_images": uncovered_imgs,
+            "uncovered_items": [
+                {
+                    "time": u["short_time"],
+                    "sender": u["sender"],
+                    "body": u["body"] or ("[" + u["kind"] + "]"),
+                    "atts": [f"{no}:{fn}" for no, fn in (u.get("atts") or [])[:3]],
+                }
+                for u in uncovered[-8:]
+            ],
+            "half_reason_static": half_reason_static,
+        }
+        with _FRESHNESS_LOCK:
+            if len(_FRESHNESS_CACHE) > 128:
+                _FRESHNESS_CACHE.clear()
+            _FRESHNESS_CACHE[str(target_dir)] = (cache_key, dict(cached_base))
+
+    # 实时计算「距客户最后消息是否 <90 秒」（防止缓存冻结在刚发完那一秒）
+    now_ts = time.time()
+    age_s = (now_ts - cached_base["latest_client_ts"]) if cached_base["latest_client_ts"] > 0 else 999999.0
+    half_reasons = []
+    if 0 <= age_s <= 90:
+        half_reasons.append(f"距客户末条仅 {int(age_s)} 秒，可能还在连发")
+    if cached_base["half_reason_static"] and age_s <= 600:
+        half_reasons.append(cached_base["half_reason_static"])
+    client_half_sent = bool(half_reasons)
+    half_sent_reason = "；".join(half_reasons)
+
+    out = dict(cached_base)
+    out.pop("half_reason_static", None)
+    out["client_half_sent"] = client_half_sent
+    out["half_sent_reason"] = half_sent_reason
+
+    if not out["has_delivery"]:
+        if client_half_sent:
+            out["state"] = "half_sent"
+            out["label"] = f"⏳ 客户疑似未发完（{half_sent_reason}）"
+        else:
+            out["state"] = "none"
+            out["label"] = "⚪ 待首次交付"
+    elif out["uncovered_count"] > 0:
+        img_note = f"含 {out['uncovered_images']} 张新图" if out["uncovered_images"] else ""
+        tail = f" · {half_sent_reason}" if client_half_sent else ""
+        out["state"] = "behind"
+        out["label"] = (
+            f"🟠 成品落后：覆盖后客户新增 {out['uncovered_count']} 条要求"
+            + (f"（{img_note}）" if img_note else "")
+            + tail
+        )
+    elif client_half_sent:
+        out["state"] = "half_sent"
+        out["label"] = f"🟡 成品暂齐但客户疑似在补充（{half_sent_reason}）"
+    else:
+        wm_tag = " · 已带水印" if out["watermarked"] else ""
+        cov = out["covered_short"] or out["latest_client_short"] or "最新"
+        out["state"] = "fresh"
+        out["label"] = f"🟢 成品已是最新（覆盖至 {cov}{wm_tag}）"
+    return out
+
+
+def codex_mark_delivered(project_id, stage="", phase="初稿_带水印",
+                         watermarked=True, delivery_subdir=""):
+    """把当前项目 000_交付版本账.json 盖章对齐至最新客户消息水位（供 UI 一键盖章或 AI 调用）。"""
+    with codex_lock():
+        cfg = load_config()
+        project = next((p for p in cfg.get("codex_projects") or []
+                        if p.get("id") == project_id), None)
+    if project is None:
+        raise RuntimeError(f"找不到在办项目 {project_id}")
+    folder = Path(project["folder"])
+    if not folder.is_dir():
+        raise RuntimeError(f"项目目录不存在: {folder}")
+    fresh = evaluate_delivery_freshness(project, cfg=cfg, folder=folder)
+    stage_info = parse_project_stages(folder)
+    cur_stage = str(stage or stage_info.get("current_stage") or "当前期").strip()
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+    cov_time = fresh.get("latest_client_time") or str(project.get("latest_msg_time") or now_s)
+    ledger_path = folder / _DELIVERY_LEDGER_NAME
+    existing = {}
+    if ledger_path.is_file():
+        try:
+            existing = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    entry = {
+        "stage": cur_stage,
+        "phase": str(phase or "初稿_带水印"),
+        "covered_msg_time": cov_time,
+        "covered_att_no": fresh.get("latest_att_no") or "",
+        "delivered_at": now_s,
+        "delivery_subdir": str(delivery_subdir or ""),
+        "watermarked": bool(watermarked),
+    }
+    existing["latest_delivery"] = entry
+    stages_map = existing.get("stages") if isinstance(existing.get("stages"), dict) else {}
+    stages_map[cur_stage] = entry
+    existing["stages"] = stages_map
+    _atomic_write_text(ledger_path, json.dumps(existing, ensure_ascii=False, indent=2))
+    with _FRESHNESS_LOCK:
+        _FRESHNESS_CACHE.pop(str(folder), None)
+    _write_project_dashboard(project, folder=folder)
+    return {"ok": True, "ledger_path": str(ledger_path), "latest_delivery": entry,
+            "delivery_freshness": evaluate_delivery_freshness(project, cfg=cfg, folder=folder)}
+
+
 def _write_project_dashboard(project, result=None, folder=None, stats=None):
     """原子维护单项目极简 000_状态看板.md（约 15 行；内容完全不变时不写盘，绝不触碰交付文件）。"""
     target_dir = Path(folder or project.get("folder") or "")
@@ -8019,6 +8432,7 @@ def _write_project_dashboard(project, result=None, folder=None, stats=None):
     blurry = int(st.get("blurry_thumbs") or 0)
     recent5 = _extract_recent_human_messages(result=result, folder=target_dir, limit=5)
     stage_info = parse_project_stages(target_dir)
+    fresh_info = evaluate_delivery_freshness(project, folder=target_dir)
 
     lines = [
         f"# 状态看板 · {order_tag} {display_name}",
@@ -8027,6 +8441,7 @@ def _write_project_dashboard(project, result=None, folder=None, stats=None):
         f"- **绑定企微群**：{group_name}",
         (f"- **同步进度**：最新消息 `{latest_time}` · 共 **{msg_count}** 条消息 / **{att_count}** 个附件"
          + ("" if blurry > 0 else " · 图片全部高清")),
+        f"- **成品版本状态**：{fresh_info.get('label') or '⚪ 待首次交付'}",
     ]
     if stage_info.get("current_stage"):
         _st_icons = {"done": "✅", "paused": "⏸", "active": "▶", "pending": "○"}
@@ -8470,14 +8885,16 @@ def codex_status():
                               time.localtime(_CODEX_LAST_TICK["at"]))
                               if _CODEX_LAST_TICK["at"] else "—"),
                 "projects": [
-                    (lambda _si: {
+                    (lambda _si, _fr: {
                         **dict(p),
                         "scopes": _codex_public_scopes(cfg, p, conv_names),
                         "stage_info": _si,
                         "current_stage": _si.get("current_stage") or "",
                         "stage_status": _si.get("stage_status") or "",
                         "stages": _si.get("stages") or [],
-                    })(parse_project_stages(p.get("folder")))
+                        "delivery_freshness": _fr,
+                    })(parse_project_stages(p.get("folder")),
+                       evaluate_delivery_freshness(p, cfg=cfg))
                     for p in running_projects
                 ],
                 "count": len(running_projects)}
@@ -9662,6 +10079,33 @@ def codex_audit_delivery(project_id, clean=False):
         })
 
     issue_files = sum(1 for it in items if it["status"] != "ok")
+    # 防白嫖初稿检查：若当前期仍处初稿/返修阶段（非终稿/已收货），提醒未加水印预览图或 3D 源文件
+    stage_info = parse_project_stages(folder)
+    st_text = str(stage_info.get("stage_status") or "")
+    is_final_stage = any(k in st_text for k in ("终稿", "已收货", "已定稿", "已结单"))
+    draft_leak_warnings = []
+    if not is_final_stage:
+        _raw_3d_exts = {".fbx", ".blend", ".step", ".stp", ".stl", ".obj", ".3mf", ".max", ".skp", ".psd", ".dwg"}
+        _wm_img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+        unwm_imgs, raw_3ds = [], []
+        for it in items:
+            rel_s = str(it["rel"])
+            low = rel_s.lower()
+            if any(tok in rel_s for tok in ("_样稿带水印", "_带水印", "_原图无水印_定稿后发", "_终稿", "终稿")):
+                continue
+            ext_s = Path(rel_s).suffix.lower()
+            if ext_s in _wm_img_exts and "_样稿预览" not in rel_s:
+                unwm_imgs.append(rel_s)
+            elif ext_s in _raw_3d_exts:
+                raw_3ds.append(rel_s)
+        if unwm_imgs:
+            draft_leak_warnings.append(
+                f"当前尚未定稿，检测到 {len(unwm_imgs)} 张无水印预览图（建议点「生成初稿水印版」防白嫖）"
+            )
+        if raw_3ds:
+            draft_leak_warnings.append(
+                f"当前尚未定稿，交付区含 {len(raw_3ds)} 个源文件（{', '.join(Path(x).name for x in raw_3ds[:3])}），请确认是否暂缓发源文件"
+            )
     return {
         "ok": True,
         "project_id": project_id,
@@ -9674,8 +10118,70 @@ def codex_audit_delivery(project_id, clean=False):
         "cleanable_count": cleanable_count,
         "cleaned_files": cleaned_files,
         "all_clean": issue_files == 0,
+        "draft_leak_warnings": draft_leak_warnings,
         "subdirs": subdirs,
         "items": items,
+    }
+
+
+def codex_watermark_preview(project_id, subdir="", text="", opacity=0.22,
+                            max_edge=1600, open_explorer=True):
+    """给项目 交付给客户/（或指定子目录）内的初稿预览图一键批量生成防白嫖斜纹水印样稿（原图零改动）。"""
+    with codex_lock():
+        cfg = load_config()
+        project = next((p for p in cfg.get("codex_projects") or []
+                        if p.get("id") == project_id), None)
+    if project is None:
+        raise RuntimeError(f"找不到在办项目 {project_id}")
+    folder = Path(project["folder"])
+    delivery_dir = folder / "交付给客户"
+    if not delivery_dir.is_dir():
+        raise RuntimeError("当前项目还没有「交付给客户/」目录，暂无预览图可加水印")
+    sub_clean = str(subdir or "").strip().strip("\\/")
+    src_dir = (delivery_dir / sub_clean) if sub_clean else delivery_dir
+    try:
+        src_res = src_dir.resolve()
+        del_res = delivery_dir.resolve()
+        if src_res != del_res and del_res not in src_res.parents:
+            raise RuntimeError("拒绝访问交付目录之外的路径")
+    except OSError as exc:
+        raise RuntimeError(f"目录路径无效: {exc}")
+    if not src_dir.is_dir():
+        raise RuntimeError(f"子目录不存在: {sub_clean}")
+
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import watermark_preview as _wp
+
+    out_name = f"{sub_clean}_样稿带水印" if sub_clean else "初稿_样稿带水印"
+    out_dir = delivery_dir / out_name
+    wm_text = str(text or "").strip() or _wp.DEFAULT_WATERMARK_TEXT
+    res = _wp.batch_watermark(
+        src_dir,
+        out_dir=out_dir,
+        text=wm_text,
+        opacity=float(opacity or 0.22),
+        max_edge=int(max_edge if max_edge is not None else 1600),
+        recursive=True,
+    )
+    if res["count"] == 0:
+        raise RuntimeError("未找到需要加水印的新图片（已有水印图或目录内暂无图片）")
+    if open_explorer:
+        try:
+            subprocess.Popen(["explorer.exe", str(out_dir)], creationflags=_WIN_NO_WINDOW)
+        except OSError:
+            pass
+    return {
+        "ok": True,
+        "project_id": project_id,
+        "project_name": project.get("alias_note") or project.get("name") or "",
+        "out_dir": str(out_dir),
+        "out_subdir": out_name,
+        "text": wm_text,
+        "count": res["count"],
+        "skipped": res["skipped"],
+        "files": res["files"],
     }
 
 

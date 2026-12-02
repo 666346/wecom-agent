@@ -60,10 +60,11 @@ def log(message):
 
 # ---------------------------------------------------------------- 异步任务
 
-TASK_TIMEOUT_SECONDS = 240  # 任何任务超过 4 分钟仍未收敛就自动置为 error
+TASK_TIMEOUT_SECONDS = 240  # 默认任何任务超过 4 分钟仍未收敛就自动置为 error
 
 
-def start_task(fn, singleton_key=None, **kwargs):
+def start_task(fn, singleton_key=None, hold_front_busy=True, timeout_s=None, **kwargs):
+    eff_timeout = int(timeout_s or TASK_TIMEOUT_SECONDS)
     with TASKS_LOCK:
         # 定期清理超过 30 分钟的已完成任务（上限 200 条），防止长跑内存持续上涨
         if len(TASKS) > 120:
@@ -92,7 +93,7 @@ def start_task(fn, singleton_key=None, **kwargs):
         task_id = uuid.uuid4().hex[:8]
         TASKS[task_id] = {"status": "running", "log": [], "result": None,
                           "error": None, "started_at": time.time(),
-                          "timeout_s": TASK_TIMEOUT_SECONDS,
+                          "timeout_s": eff_timeout,
                           "singleton_key": singleton_key}
 
     def emit(message):
@@ -118,14 +119,14 @@ def start_task(fn, singleton_key=None, **kwargs):
 
     def runner():
         try:
-            # 标记前台耗时任务：3 秒同步 / 5 分钟自动同步见到就主动让路
-            with T.front_busy():
+            # 常规前台短任务置 front_busy 让路；超长重扫内存任务（hold_front_busy=False）不把 19 个在办项目集体锁死
+            if hold_front_busy:
+                with T.front_busy():
+                    result = fn(emit, **kwargs)
+            else:
                 result = fn(emit, **kwargs)
         except BaseException as exc:
             # SystemExit / KeyboardInterrupt 等 BaseException 也必须收敛。
-            # 外部运行时可能把 shutil.rmtree 包装成带守卫的版本，守卫拒绝时
-            # 抛的正是 SystemExit；只捕获 Exception 会让线程静默死亡、任务
-            # 永远停在 running，前端就一直卡在「正在导出…」。
             fail(f"{type(exc).__name__}: {exc}", traceback.format_exc())
             return
         with TASKS_LOCK:
@@ -149,21 +150,21 @@ def task_worker():
 
 
 def task_watchdog():
-    """单一常驻巡检替代每任务一个 watchdog 线程，避免入口现开线程。"""
+    """单一常驻巡检替代每任务一个 watchdog 线程，按各自 timeout_s 收敛超时任务。"""
     while True:
         time.sleep(2)
         now = time.time()
         expired = []
         with TASKS_LOCK:
             for task_id, task in TASKS.items():
+                lim = float(task.get("timeout_s") or TASK_TIMEOUT_SECONDS)
                 if (task.get("status") == "running"
-                        and now - float(task.get("started_at") or 0)
-                        > TASK_TIMEOUT_SECONDS):
-                    expired.append(task_id)
-        for task_id in expired:
+                        and now - float(task.get("started_at") or 0) > lim):
+                    expired.append((task_id, int(lim)))
+        for task_id, lim in expired:
             fail = _TASK_FAIL.get(task_id)
             if fail:
-                fail(f"任务超时（超过 {TASK_TIMEOUT_SECONDS} 秒仍未完成），"
+                fail(f"任务超时（超过 {lim} 秒仍未完成），"
                      "已自动结束；请查看服务日志定位卡点")
 
 
@@ -406,7 +407,18 @@ def set_sync(enabled):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows 下 SO_REUSEADDR (allow_reuse_address=True) 会允许两个进程同时绑定 8765 引发双开互殴！
+    allow_reuse_address = (sys.platform != "win32")
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            import socket
+            SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -677,6 +689,25 @@ class Handler(BaseHTTPRequestHandler):
                             zip_name=str(body.get("zip_name") or ""),
                             open_explorer=bool(body.get("open_explorer", True)),
                         ))
+                if path == "/api/codex/watermark-preview":
+                    with T.front_busy():
+                        return self._json(T.codex_watermark_preview(
+                            body.get("project_id") or body.get("id") or "",
+                            subdir=str(body.get("subdir") or ""),
+                            text=str(body.get("text") or ""),
+                            opacity=float(body.get("opacity") or 0.22),
+                            max_edge=int(body.get("max_edge") or 1600),
+                            open_explorer=bool(body.get("open_explorer", True)),
+                        ))
+                if path == "/api/codex/mark-delivered":
+                    with T.front_busy():
+                        return self._json(T.codex_mark_delivered(
+                            body.get("project_id") or body.get("id") or "",
+                            stage=str(body.get("stage") or ""),
+                            phase=str(body.get("phase") or "初稿_带水印"),
+                            watermarked=bool(body.get("watermarked", True)),
+                            delivery_subdir=str(body.get("delivery_subdir") or ""),
+                        ))
                 if path == "/api/codex/transfer":
                     pid = str(body.get("id") or "")
                     tgt = str(body.get("target") or "codex")
@@ -730,7 +761,10 @@ class Handler(BaseHTTPRequestHandler):
                         ids=[str(x) for x in ids], zip_mode=zip_mode,
                         lite_mode=lite_mode)})
                 if path == "/api/rescan":
-                    return self._json({"task_id": start_task(task_rescan, singleton_key="rescan")})
+                    # 重扫密钥耗时 1~3 分钟，严禁长占 front_busy 锁死后台 19 个在办项目
+                    return self._json({"task_id": start_task(
+                        task_rescan, singleton_key="rescan",
+                        hold_front_busy=False, timeout_s=360)})
                 if path == "/api/refresh":
                     # 全部耗时任务异步化：HTTP <0.1s 返回 task_id（同类型任务防重入）；支持按当前企业秒刷
                     req_acc = str(body.get("account") or "").strip()
@@ -844,9 +878,43 @@ def codex_worker():
         time.sleep(sleep_s)
 
 
+_SINGLE_INSTANCE_MUTEX = None
+
+
+def _acquire_single_instance_mutex():
+    """Windows 单实例硬互斥锁：杜绝双开 web_app.py 同绑 8765 互殴引发 600MB/5s 磁盘风暴。"""
+    global _SINGLE_INSTANCE_MUTEX
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, f"Local\\WeComAIWorkbench_{PORT}_SingleInstance")
+        err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _SINGLE_INSTANCE_MUTEX = handle
+        return True
+    except Exception:
+        return True
+
+
 def main():
     global SERVER
     url = f"http://{HOST}:{PORT}"
+    if not _acquire_single_instance_mutex():
+        print("An instance is already running (single-instance mutex); exiting cleanly.", flush=True)
+        if os.environ.get("WECOM_NO_BROWSER") != "1":
+            webbrowser.open_new(url)
+        return
     try:
         SERVER = Server((HOST, PORT), Handler)
     except OSError:
@@ -881,87 +949,96 @@ def main():
     log(f"[sandbox] sitecustomize_loaded={_sb['shim_loaded']} "
         f"restored_delete_primitives={_sb['restored']} "
         f"ignore_environment={bool(sys.flags.ignore_environment)}")
-    # 启动自动清扫：清理超过 2 小时的孤儿导出临时目录 + 解密库残留 SQLite 侧车，防硬盘堆积与热日志隐患
-    try:
-        _cfg_boot = T.load_config()
-        _tmp_root = RUNTIME / "tmp_export"
-        _freed_bytes, _removed_dirs = 0, 0
-        if _tmp_root.is_dir():
-            _cutoff = time.time() - 7200
-            for _child in list(_tmp_root.iterdir()):
-                try:
-                    if _child.stat().st_mtime < _cutoff:
-                        if _child.is_dir():
-                            _freed_bytes += sum(
-                                f.stat().st_size for f in _child.rglob("*") if f.is_file()
-                            )
-                            shutil.rmtree(_child, ignore_errors=True)
-                        else:
-                            _freed_bytes += _child.stat().st_size
-                            _child.unlink(missing_ok=True)
-                        _removed_dirs += 1
-                except OSError:
-                    pass
-        _sidecars_cleaned = 0
-        for _acc in _cfg_boot.get("accounts") or []:
-            _dd = Path(_acc.get("decrypted_dir") or "")
-            if not _dd.is_dir():
-                continue
-            for _dbn in ("message.db", "session.db", "user.db", "message_idx.db"):
-                _dbp = _dd / _dbn
-                for _suf in ("-journal", "-wal", "-shm"):
-                    _sp = Path(str(_dbp) + _suf)
-                    if _sp.exists():
-                        try:
-                            _sp.unlink(missing_ok=True)
-                            _sidecars_cleaned += 1
-                        except OSError:
-                            pass
-        if _removed_dirs or _sidecars_cleaned:
-            log(f"[cleanup] 启动清扫完成：移除 {_removed_dirs} 个孤儿临时导出目录"
-                f"（释放 {_freed_bytes / 1048576:.1f} MB），清理 {_sidecars_cleaned} 个解密库旧侧车")
-        for _acc in _cfg_boot.get("accounts") or []:
-            T._ensure_message_index(_acc, _cfg_boot)
-    except Exception as exc:
-        log(f"[db] 启动清扫或消息表索引预热失败（不影响启动）：{exc}")
-    # 启动时同步预热 7 个正式项目会话的消息快照（约 12 秒），
-    # 服务开始监听后首次打开/复测就是完整数据，不再出现 pending 空窗。
-    try:
-        _warm_t0 = time.perf_counter()
-        _seen = set()
-        for _project in _cfg_boot.get("codex_projects") or []:
-            if _project.get("status") != "running":
-                continue
-            for _entry in T._codex_scope_entries(_project.get("scope")):
-                _aid, _cid = str(_entry.get("account") or ""), str(_entry.get("cid") or "")
-                if (_aid, _cid) in _seen or not _cid:
+    def _boot_warmup():
+        # 后台异步启动初始化：HTTP 端口先秒级就绪（/api/health < 0.3s），绝不再阻塞 launch_web.vbs 与浏览器
+        _cfg_boot = None
+        try:
+            _cfg_boot = T.load_config()
+            _tmp_root = RUNTIME / "tmp_export"
+            _freed_bytes, _removed_dirs = 0, 0
+            if _tmp_root.is_dir():
+                _cutoff = time.time() - 7200
+                for _child in list(_tmp_root.iterdir()):
+                    try:
+                        if _child.stat().st_mtime < _cutoff:
+                            if _child.is_dir():
+                                _freed_bytes += sum(
+                                    f.stat().st_size for f in _child.rglob("*") if f.is_file()
+                                )
+                                shutil.rmtree(_child, ignore_errors=True)
+                            else:
+                                _freed_bytes += _child.stat().st_size
+                                _child.unlink(missing_ok=True)
+                            _removed_dirs += 1
+                    except OSError:
+                        pass
+            _sidecars_cleaned = 0
+            for _acc in _cfg_boot.get("accounts") or []:
+                _dd = Path(_acc.get("decrypted_dir") or "")
+                if not _dd.is_dir():
                     continue
-                _seen.add((_aid, _cid))
-                _acc = T._find_acc(_cfg_boot, _aid)
-                if _acc:
-                    T._message_index(_cfg_boot, _acc, _cid, allow_stale=False)
-        log(f"[msg-index] 启动预热 {len(_seen)} 个会话完成"
-            f"（{time.perf_counter() - _warm_t0:.1f}s）")
-    except Exception as exc:
-        log(f"[msg-index] 启动预热跳过：{exc}")
-    # 启动时补齐/核对各在办项目的 000_状态看板.md 与两个根目录的 000_全部单子总览.md（内容不变不写盘）
-    try:
-        _dash_res = T.refresh_codex_dashboards(T.load_config())
-        log(f"[dashboard] 启动核对完成：看板更新 {len(_dash_res.get('boards_updated') or [])} 个 / "
-            f"总览更新 {len(_dash_res.get('overviews_updated') or [])} 个")
-    except Exception as exc:
-        log(f"[dashboard] 启动核对跳过：{exc}")
-    # 顶部状态预热 + 后台 2 秒刷新：/api/status 永远是毫秒级内存命中
-    try:
-        _STATUS_CACHE.update({"at": time.time(),
-                              "data": T.account_status(T.load_config())})
-    except Exception as exc:
-        log(f"[status] 首次快照失败：{exc}")
+                for _dbn in ("message.db", "session.db", "user.db", "message_idx.db"):
+                    _dbp = _dd / _dbn
+                    for _suf in ("-journal", "-wal", "-shm"):
+                        _sp = Path(str(_dbp) + _suf)
+                        if _sp.exists():
+                            try:
+                                _sp.unlink(missing_ok=True)
+                                _sidecars_cleaned += 1
+                            except OSError:
+                                pass
+            if _removed_dirs or _sidecars_cleaned:
+                log(f"[cleanup] 启动清扫完成：移除 {_removed_dirs} 个孤儿临时导出目录"
+                    f"（释放 {_freed_bytes / 1048576:.1f} MB），清理 {_sidecars_cleaned} 个解密库旧侧车")
+        except Exception as exc:
+            log(f"[db] 启动清扫跳过（不影响启动）：{exc}")
+
+        # 顶部状态快照先就绪，再立即拉起在办目录实时监控
+        try:
+            _STATUS_CACHE.update({"at": time.time(),
+                                  "data": T.account_status(T.load_config())})
+        except Exception as exc:
+            log(f"[status] 首次快照失败：{exc}")
+
+        try:
+            _dash_res = T.refresh_codex_dashboards(T.load_config())
+            log(f"[dashboard] 启动核对完成：看板更新 {len(_dash_res.get('boards_updated') or [])} 个 / "
+                f"总览更新 {len(_dash_res.get('overviews_updated') or [])} 个")
+        except Exception as exc:
+            log(f"[dashboard] 启动核对跳过：{exc}")
+
+        threading.Thread(target=codex_worker, daemon=True).start()
+
+        # 温和低优先后台预热侧车索引与在办会话快照（每条间隔 50ms 让出磁盘与 CPU，不卡前台）
+        try:
+            _cfg_warm = _cfg_boot or T.load_config()
+            for _acc in _cfg_warm.get("accounts") or []:
+                T._ensure_message_index(_acc, _cfg_warm)
+                time.sleep(0.03)
+            _warm_t0 = time.perf_counter()
+            _seen = set()
+            for _project in _cfg_warm.get("codex_projects") or []:
+                if _project.get("status") != "running":
+                    continue
+                for _entry in T._codex_scope_entries(_project.get("scope")):
+                    _aid, _cid = str(_entry.get("account") or ""), str(_entry.get("cid") or "")
+                    if (_aid, _cid) in _seen or not _cid:
+                        continue
+                    _seen.add((_aid, _cid))
+                    _acc = T._find_acc(_cfg_warm, _aid)
+                    if _acc:
+                        T._message_index(_cfg_warm, _acc, _cid, allow_stale=False, background=True)
+                        time.sleep(0.05)
+            log(f"[msg-index] 后台温和预热 {len(_seen)} 个会话完成"
+                f"（{time.perf_counter() - _warm_t0:.1f}s）")
+        except Exception as exc:
+            log(f"[msg-index] 后台预热跳过：{exc}")
+
     for _ in range(4):
         threading.Thread(target=task_worker, daemon=True).start()
     threading.Thread(target=task_watchdog, daemon=True).start()
     threading.Thread(target=status_refresher, daemon=True).start()
-    threading.Thread(target=codex_worker, daemon=True).start()
+    threading.Thread(target=_boot_warmup, daemon=True).start()
     print(f"WeCom AI Export Tool running at {url}", flush=True)
     print("Keep this window open. Close it or press Ctrl+C to stop the service.", flush=True)
     if os.environ.get("WECOM_NO_BROWSER") != "1":
