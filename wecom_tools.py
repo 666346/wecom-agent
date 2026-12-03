@@ -4648,13 +4648,24 @@ def web_export(cfg, acc, cid, name=None, cache_fallback=False):
 CACHE_SUBDIRS = ("File", "Image", "Voice", "Video", "Emotion", "Files", "Images")
 
 
-def _cache_dirs_of(acc, cfg=None):
-    """宿主机 + 所有 Sandboxie 沙盒里该账号的 Cache 目录（去重）。"""
-    roots = [Path(acc.get("cache_dir")
-                  or (Path(acc["data_dir"]).parent / "Cache"))]
+_CACHE_DIRS_LOCK = threading.Lock()
+_CACHE_DIRS_CACHE = {}
+
+
+def _cache_dirs_of(acc, cfg=None, ttl=30.0):
+    """宿主机 + 所有 Sandboxie 沙盒里该账号的 Cache 目录（去重，30s 内存缓存，避免消息循环里数百次 realpath）。"""
+    aid = str((acc or {}).get("id") or "")
+    base_dir = str((acc or {}).get("cache_dir") or (Path(acc["data_dir"]).parent / "Cache"))
+    now = time.monotonic()
+    if ttl > 0 and aid:
+        with _CACHE_DIRS_LOCK:
+            hit = _CACHE_DIRS_CACHE.get(aid)
+            if hit is not None and hit[0] == base_dir and now - hit[1] < ttl:
+                return list(hit[2])
+    roots = [Path(base_dir)]
     try:
         for item in discover_wxwork_roots(cfg or load_config()):
-            candidate = item["root"] / acc["id"] / "Cache"
+            candidate = item["root"] / aid / "Cache"
             if candidate.is_dir():
                 roots.append(candidate)
     except (OSError, ValueError, KeyError):
@@ -4668,21 +4679,24 @@ def _cache_dirs_of(acc, cfg=None):
         if key not in seen:
             seen.add(key)
             out.append(root)
+    if aid:
+        with _CACHE_DIRS_LOCK:
+            _CACHE_DIRS_CACHE[aid] = (base_dir, now, list(out))
     return out
 
 
 _MONTH_DIR_RE = re.compile(r"^\d{4}-\d{2}$")
 _CACHE_FP_LOCK = threading.Lock()
 _CACHE_FP_CACHE = {}
+_FOLDER_SIG_CACHE = {}
 
 
-def _cache_dir_fingerprint(acc, cfg=None, ttl=5.0):
-    """稳定目录指纹（含 5s 内存 TTL + 30s 目录 mtime 预检）：覆盖 File/Image/Video/Voice 近 2 个月份与 Temp。
+def _cache_dir_fingerprint(acc, cfg=None, ttl=10.0):
+    """稳定目录指纹（三层缓存：10s 账号 TTL + 30s 整组 mtime 预检 + 单目录 (路径, mtime_ns) 缓存）。
 
-    两层节流彻底根除 3000+ 文件目录高频枚举引发的 60~75s 看门狗停滞：
-    - 5 秒内重复调用直接命中内存指纹（<0.05ms，零磁盘扫描）；
-    - 30 秒内若各目标目录本身 mtime_ns 未变，复用上次目录指纹（零 os.scandir）；
-    - 企微落盘新图片/文件时 Windows NTFS 立刻更新目录 mtime_ns，下轮立即重算。
+    三层节流彻底根除 3000+ 文件目录高频枚举引发的 60~90s 看门狗停滞：
+    - 10 秒内重复调用直接命中账号级内存指纹（<0.05ms，零磁盘扫描）；
+    - 单月目录来新图时，只重扫 mtime_ns 变化的那 1 个目录，其余 16 个未变目录（含 Image/Temp 1400+ 文件）全部零 scandir 直接复用摘要。
     """
     aid = str(acc.get("id") or "")
     now = time.monotonic()
@@ -4739,10 +4753,16 @@ def _cache_dir_fingerprint(acc, cfg=None, ttl=5.0):
                 hit["at"] = now
                 return hit["fp"]
 
-    def entries_sig(folder):
+    def entries_sig(folder_str, mtime_ns):
+        fkey = folder_str.casefold()
+        if ttl > 0 and mtime_ns:
+            with _CACHE_FP_LOCK:
+                fhit = _FOLDER_SIG_CACHE.get(fkey)
+                if fhit is not None and fhit[0] == mtime_ns:
+                    return fhit[1]
         try:
             items = []
-            with os.scandir(folder) as it:
+            with os.scandir(folder_str) as it:
                 for entry in it:
                     try:
                         sz = entry.stat(follow_symlinks=False).st_size if entry.is_file(follow_symlinks=False) else -1
@@ -4751,11 +4771,17 @@ def _cache_dir_fingerprint(acc, cfg=None, ttl=5.0):
                     items.append((entry.name, sz))
             items.sort()
             blob = repr(tuple(items)).encode("utf-8", "replace")
-            return hashlib.blake2b(blob, digest_size=8).hexdigest()
+            digest = hashlib.blake2b(blob, digest_size=8).hexdigest()
         except OSError:
-            return "missing"
+            digest = "missing"
+        if mtime_ns:
+            with _CACHE_FP_LOCK:
+                if len(_FOLDER_SIG_CACHE) > 256:
+                    _FOLDER_SIG_CACHE.clear()
+                _FOLDER_SIG_CACHE[fkey] = (mtime_ns, digest)
+        return digest
 
-    parts = tuple((str(folder), entries_sig(folder)) for folder in target_folders)
+    parts = tuple((fstr, entries_sig(fstr, mt)) for fstr, mt in dir_mtimes_t)
     if aid:
         with _CACHE_FP_LOCK:
             _CACHE_FP_CACHE[aid] = {
@@ -4776,14 +4802,23 @@ def invalidate_media_caches(accounts=None):
         with _CACHE_INDEX_LOCK:
             for aid in aids:
                 _CACHE_INDEX_CACHE.pop(aid, None)
+        with _CACHE_DIRS_LOCK:
+            for aid in aids:
+                _CACHE_DIRS_CACHE.pop(aid, None)
         with _CACHE_FP_LOCK:
             for aid in aids:
-                _CACHE_FP_CACHE.pop(aid, None)
+                old = _CACHE_FP_CACHE.pop(aid, None)
+                if old and old.get("dir_mtimes"):
+                    for fstr, _ in old["dir_mtimes"]:
+                        _FOLDER_SIG_CACHE.pop(fstr.casefold(), None)
         return
     with _CACHE_INDEX_LOCK:
         _CACHE_INDEX_CACHE.clear()
+    with _CACHE_DIRS_LOCK:
+        _CACHE_DIRS_CACHE.clear()
     with _CACHE_FP_LOCK:
         _CACHE_FP_CACHE.clear()
+        _FOLDER_SIG_CACHE.clear()
     with _EXTRA_SCAN_CACHE_LOCK:
         _EXTRA_SCAN_CACHE["at"] = 0.0
         _EXTRA_SCAN_CACHE["dirs_key"] = None
@@ -7077,6 +7112,8 @@ def rescan(progress=None):
         aid = acc["id"]
         if aid in added:
             return True
+        if not is_account_sync_enabled(acc) and aid not in added and (CACHE / f"conv_{aid}.json").is_file():
+            return False
         if str(acc.get("key") or "") != before_keys.get(aid, ""):
             return True
         cfile = CACHE / f"conv_{aid}.json"
@@ -10415,9 +10452,13 @@ def codex_audit_delivery(project_id, clean=False):
     }
 
 
-def codex_watermark_preview(project_id, subdir="", text="", opacity=0.22,
-                            max_edge=1600, open_explorer=True):
-    """给项目 交付给客户/（或指定子目录）内的初稿预览图一键批量生成防白嫖斜纹水印样稿（原图零改动）。"""
+def codex_watermark_preview(project_id, subdir="", text="", opacity=0.28,
+                            max_edge=1600, open_explorer=True,
+                            only_files=None, clean_out=False):
+    """给项目 交付给客户/（或指定子目录）内的初稿/局部返修预览图生成防白嫖斜纹水印样稿（原图零改动）。
+
+    only_files: 可选关键词列表/逗号分隔串，局部返修时只输出客户指定的修改样稿，已过审视角不重发。
+    """
     with codex_lock():
         cfg = load_config()
         project = next((p for p in cfg.get("codex_projects") or []
@@ -10452,9 +10493,11 @@ def codex_watermark_preview(project_id, subdir="", text="", opacity=0.22,
         src_dir,
         out_dir=out_dir,
         text=wm_text,
-        opacity=float(opacity or 0.22),
+        opacity=float(opacity or 0.28),
         max_edge=int(max_edge if max_edge is not None else 1600),
         recursive=True,
+        only_files=only_files,
+        clean_out=bool(clean_out),
     )
     if res["count"] == 0:
         raise RuntimeError("未找到需要加水印的新图片（已有水印图或目录内暂无图片）")

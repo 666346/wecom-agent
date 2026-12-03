@@ -53,12 +53,12 @@ def apply_watermark_image(
     src_path: Path,
     dst_path: Path,
     text: str = DEFAULT_WATERMARK_TEXT,
-    opacity: float = 0.22,
+    opacity: float = 0.28,
     angle: float = 28.0,
     max_edge: int = 1600,
     quality: int = 88,
 ):
-    """给单张图片添加斜向交错防白嫖水印并剥离全部元数据输出到 dst_path（原图零改动）。"""
+    """给单张图片添加高反差双层斜向交错防白嫖水印并剥离全部元数据输出到 dst_path（原图零改动）。"""
     from PIL import Image, ImageDraw
 
     src_path = Path(src_path)
@@ -75,11 +75,11 @@ def apply_watermark_image(
             im = im.resize((nw, nh), Image.Resampling.LANCZOS)
             w, h = im.size
 
-        # 按画面短边自适应字号，保证 800px~1600px 图都清晰克制
-        font_size = max(16, min(38, int(min(w, h) * 0.028)))
+        # 按画面短边自适应字号，保证 800px~1600px 浅灰/纯白/暗场图均清晰可辨且不遮挡细节
+        font_size = max(18, min(40, int(min(w, h) * 0.030)))
         font = _pick_font(font_size)
 
-        # 在足够覆盖旋转后画面的大透明层上绘制交错平铺水印
+        # 在足够覆盖旋转后画面的大透明层上绘制双层高反差交错平铺水印
         diag = int(math.hypot(w, h)) + 200
         overlay = Image.new("RGBA", (diag, diag), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
@@ -88,11 +88,11 @@ def apply_watermark_image(
         tw = max(1, bbox[2] - bbox[0])
         th = max(1, bbox[3] - bbox[1])
 
-        step_x = int(tw + max(90, font_size * 4.5))
-        step_y = int(th + max(95, font_size * 4.8))
+        step_x = int(tw + max(75, font_size * 3.6))
+        step_y = int(th + max(78, font_size * 3.8))
 
         alpha_light = int(round(255 * opacity))
-        alpha_shadow = int(round(255 * opacity * 0.65))
+        alpha_shadow = int(round(255 * min(0.65, opacity * 0.85)))
         fill_light = (255, 255, 255, alpha_light)
         fill_shadow = (15, 23, 42, alpha_shadow)
 
@@ -103,6 +103,7 @@ def apply_watermark_image(
             x = -step_x + x_offset
             while x < diag + step_x:
                 draw.text((x + 1, y + 1), text, font=font, fill=fill_shadow)
+                draw.text((x - 1, y - 1), text, font=font, fill=fill_shadow)
                 draw.text((x, y), text, font=font, fill=fill_light)
                 x += step_x
             y += step_y
@@ -127,19 +128,47 @@ def apply_watermark_image(
     }
 
 
+def _matches_only_files(path: Path, rel: Path, only_files) -> bool:
+    if not only_files:
+        return True
+    name_l = path.name.lower()
+    stem_l = path.stem.lower()
+    rel_l = str(rel).replace("\\", "/").lower()
+    for tok in only_files:
+        t = str(tok or "").strip().lower()
+        if not t:
+            continue
+        if t in name_l or t in stem_l or t in rel_l:
+            return True
+    return False
+
+
 def batch_watermark(
     input_path: Path,
     out_dir: Path = None,
     text: str = DEFAULT_WATERMARK_TEXT,
-    opacity: float = 0.22,
+    opacity: float = 0.28,
     angle: float = 28.0,
     max_edge: int = 1600,
     recursive: bool = True,
+    only_files=None,
+    clean_out: bool = False,
 ):
-    """对单张图片或目录批量生成防白嫖水印样稿，原图零改动。"""
+    """对单张图片或目录批量/精准挑图生成防白嫖水印样稿，原图零改动。
+
+    only_files: 可选关键词列表（如 ["01_正视图", "06_顶部鱼灯"]），局部返修时只出客户指定的修改样稿，
+    绝不重发客户已满意的其余视角。
+    """
     src = Path(input_path)
     if not src.exists():
         raise FileNotFoundError(f"路径不存在: {src}")
+
+    if isinstance(only_files, str):
+        only_files = [x.strip() for x in only_files.replace("，", ",").split(",") if x.strip()]
+    elif only_files:
+        only_files = [str(x).strip() for x in only_files if str(x).strip()]
+    else:
+        only_files = []
 
     if src.is_file():
         target_dir = Path(out_dir) if out_dir else (src.parent / f"{src.parent.name}_样稿带水印")
@@ -158,6 +187,13 @@ def batch_watermark(
         }
 
     target_dir = Path(out_dir) if out_dir else (src / "初稿_样稿带水印")
+    if clean_out and target_dir.is_dir():
+        for old_f in list(target_dir.rglob("*")):
+            if old_f.is_file() and old_f.suffix.lower() in IMAGE_EXTS:
+                try:
+                    old_f.unlink()
+                except OSError:
+                    pass
     target_resolved = target_dir.resolve()
     files_out = []
     skipped = 0
@@ -180,6 +216,9 @@ def batch_watermark(
             skipped += 1
             continue
         if _is_already_watermarked(fp):
+            skipped += 1
+            continue
+        if only_files and not _matches_only_files(fp, rel, only_files):
             skipped += 1
             continue
         dst_rel = rel.with_name(f"{fp.stem}_样稿预览.jpg")
@@ -205,9 +244,11 @@ def main():
     parser.add_argument("input", help="单张图片路径或包含预览图的目录")
     parser.add_argument("--out-dir", default="", help="水印样稿输出目录（留空自动在同级生成 *_样稿带水印/）")
     parser.add_argument("--text", default=DEFAULT_WATERMARK_TEXT, help="平铺水印文案")
-    parser.add_argument("--opacity", type=float, default=0.22, help="水印不透明度 0.08~0.65（默认 0.22）")
+    parser.add_argument("--opacity", type=float, default=0.28, help="水印不透明度 0.08~0.65（默认 0.28）")
     parser.add_argument("--angle", type=float, default=28.0, help="斜纹倾角（默认 28 度）")
     parser.add_argument("--max-edge", type=int, default=1600, help="样稿长边上限像素（默认 1600，0 表示原尺寸）")
+    parser.add_argument("--include", default="", help="局部返修精准挑图：逗号分隔文件名关键词（只给指定样稿加水印，已过审视角不重发）")
+    parser.add_argument("--clean-out", action="store_true", help="写入前先清理输出目录中的旧样稿图片，防误发多余已过审视角")
     parser.add_argument("--no-recursive", action="store_true", help="仅处理顶层图片，不递归子目录")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式结果")
     args = parser.parse_args()
@@ -220,6 +261,8 @@ def main():
         angle=args.angle,
         max_edge=args.max_edge,
         recursive=(not args.no_recursive),
+        only_files=args.include,
+        clean_out=bool(args.clean_out),
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

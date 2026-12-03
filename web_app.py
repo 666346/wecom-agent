@@ -289,7 +289,7 @@ def _trigger_bg_wal_sync(cfg, account_id):
 
 
 def status_refresher():
-    """后台刷新顶部状态快照；HTTP 只读内存，绝不因目录枚举/句柄扫描影响企业微信。"""
+    """后台刷新顶部状态快照（15s 周期，切换同步开关或别名时另有即时更新）；HTTP 只读内存。"""
     while True:
         try:
             data = T.account_status(T.load_config())
@@ -297,7 +297,7 @@ def status_refresher():
                 _STATUS_CACHE.update({"at": time.time(), "data": data})
         except Exception as exc:
             log(f"[status] 快照刷新异常：{exc}")
-        time.sleep(5)
+        time.sleep(15)
 
 
 def task_codex_refresh(emit, project_id):
@@ -403,8 +403,27 @@ def set_sync(enabled):
 
 # ---------------------------------------------------------------- HTTP
 
+def _boost_http_thread_priority():
+    """在 BelowNormal 后台进程内把 HTTP 监听与请求线程提至等效 Normal（优先级 8），
+    确保 Blender/渲染满载 CPU 时 /api/health 与前端点击依然毫秒响应，而后台同步线程继续礼让前台。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        THREAD_PRIORITY_HIGHEST = 2
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.restype = wintypes.HANDLE
+        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k32.SetThreadPriority.restype = wintypes.BOOL
+        k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_HIGHEST)
+    except Exception:
+        pass
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
     # Windows 下 SO_REUSEADDR (allow_reuse_address=True) 会允许两个进程同时绑定 8765 引发双开互殴！
     allow_reuse_address = (sys.platform != "win32")
 
@@ -421,6 +440,10 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "WeComLocal/1.0"
+
+    def handle(self):
+        _boost_http_thread_priority()
+        super().handle()
 
     def log_message(self, fmt, *args):
         pass  # 不刷控制台
@@ -693,9 +716,11 @@ class Handler(BaseHTTPRequestHandler):
                             body.get("project_id") or body.get("id") or "",
                             subdir=str(body.get("subdir") or ""),
                             text=str(body.get("text") or ""),
-                            opacity=float(body.get("opacity") or 0.22),
+                            opacity=float(body.get("opacity") or 0.28),
                             max_edge=int(body.get("max_edge") or 1600),
                             open_explorer=bool(body.get("open_explorer", True)),
+                            only_files=body.get("only_files"),
+                            clean_out=bool(body.get("clean_out", False)),
                         ))
                 if path == "/api/codex/mark-delivered":
                     with T.front_busy():
@@ -1078,8 +1103,9 @@ def main():
     if os.environ.get("WECOM_NO_BROWSER") != "1":
         threading.Thread(target=lambda: (time.sleep(1.0), webbrowser.open_new(url)),
                          daemon=True).start()
+    _boost_http_thread_priority()
     try:
-        SERVER.serve_forever(poll_interval=0.5)
+        SERVER.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         pass
     finally:

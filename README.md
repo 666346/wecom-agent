@@ -1,6 +1,6 @@
 # WeCom AI 工作台（WeCom Agent Workbench）
 
-[![Release](https://img.shields.io/badge/Release-v2.7.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.7.0)
+[![Release](https://img.shields.io/badge/Release-v2.8.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.8.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
@@ -53,7 +53,12 @@
 
 ## 版本更新记录
 
-### v2.7.0（当前最新 · 企业级信息同步开关 + 根治 20 秒超时与 70 秒看门狗停滞）
+### v2.8.0（当前最新 · 局部返修精准出图水印 + 单目录 mtime 三层缓存 + HTTP 线程优先级隔离）
+- **局部返修精准挑图（已过审样稿绝不重发）+ 水印可见度升级**：[tools/watermark_preview.py](tools/watermark_preview.py) 默认不透明度提至 `0.28` 并升级双边高反差暗影描边（浅灰棚拍底图与暗场均清晰可辨防白嫖）；新增 `--include "关键词1,关键词2"` 与 `--clean-out` 参数（同步透传至 `/api/codex/watermark-preview`），局部返修只给客户指定修改的 `1~3` 张必看样稿加水印输出，已满意/已过审的其余视角绝不重发；同步写入开工/续改/补齐缺口全套口令。
+- **彻底解决渲染高负载下 `/api/health` 2.8~5s 卡顿**：`web_app.py` 保持进程 `BelowNormal` 礼让前台的同时，把 HTTP 监听与请求线程提至等效 `Normal`（Win32 `THREAD_PRIORITY_HIGHEST`），并将 `Server.request_queue_size` 从默认 `5` 扩至 `64`、`serve_forever(poll_interval=0.2)`、`status_refresher` 降频至 15 秒，即使 Blender 满载渲染期间 HTTP 响应仍保持毫秒级。
+- **彻底消除单月来图引发的全目录重扫与 624x `realpath` 风暴**：`_cache_dirs_of()` 增加 30 秒 TTL 内存缓存；`_cache_dir_fingerprint()` 升级为三层缓存（10s 账号 TTL + 30s 整组预检 + 单目录 `(路径, mtime_ns)` 缓存），单月目录落盘新图时其余 16 个目录零 `os.scandir` 直接复用摘要；`rescan()` 尊重企业级 `sync_enabled` 开关，不再顺带重解已暂停的冷企业。
+
+### v2.7.0（企业级信息同步开关 + 根治 20 秒超时与 70 秒看门狗停滞）
 - **新增企业级信息同步独立开关与自定义别名**：新增 `POST /api/account/sync` 与 `POST /api/account/alias`，支持单企业独立开/关、`active_projects_only`（⚡ 仅同步在办企业）/ 全部开启 / 全部暂停批量模式，以及任意企业自定义备注名（彻底解决空表账号回退尾号辨识难）；顶部账号弹窗、Tab 1 左侧企业下拉旁同步胶囊、Tab 2 暂停提醒与一键恢复全面联动。
 - **6 条后台链路彻底零读盘硬隔离**：关闭同步的企业在 `codex_tick`、`_trigger_bg_wal_sync`、`/api/changes`、5 分钟 `sync`、`_boot_warmup` 与「刷新全部企业」中全部强制跳过（0 读盘 / 0 解密），但仍可秒看历史缓存并通过单企业「刷新列表」按需手动拉新。
 - **彻底根治 20 秒请求超时与「实时同步暂时不可用」**：`sync_live_db` 引入按账号单飞互斥锁（`_sync_acct_lock_for`）消除 5 路并发写踩踏，WAL 增量补丁去除高频同步 `os.fsync()` 并将 `PRAGMA quick_check` 改为 60 秒节流抽检；`/api/changes` 全面改为纯只读查询 + 异步单飞唤醒（实测 `12~24ms` 返回，永不超 20 秒）。
