@@ -393,6 +393,21 @@ body{display:flex;flex-direction:column}
 .gapbtn:hover{background:#fed7aa;color:#7c2d12}
 .audit-warn{margin-top:6px;padding:7px 10px;border-radius:8px;background:#fefce8;
   border:1px solid #fde047;color:#854d0e;font-size:11.5px;line-height:1.5}
+.syncchip{flex:none;border-radius:999px;padding:4px 9px;font-size:11px;font-weight:700;
+  cursor:pointer;font-family:inherit;white-space:nowrap;border:1px solid #86efac;
+  background:#ecfdf5;color:#15803d;transition:all .15s}
+.syncchip:hover{filter:brightness(.96)}
+.syncchip.off{border-color:#cbd5e1;background:#f1f5f9;color:#64748b}
+.acct-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:8px 10px;margin-bottom:10px;border-radius:8px;background:#f8fafc;border:1px solid var(--border)}
+.acct-sync-btn{margin-left:auto;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;
+  cursor:pointer;font-family:inherit;border:1px solid #86efac;background:#ecfdf5;color:#15803d;transition:all .15s}
+.acct-sync-btn:hover{filter:brightness(.95)}
+.acct-sync-btn.off{border-color:#cbd5e1;background:#f1f5f9;color:#64748b}
+.acct-sync-btn:disabled{opacity:.55;cursor:wait}
+.acct.paused{background:#f8fafc;border-color:#e2e8f0;opacity:.86}
+.pausedtag{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;
+  font-size:11px;font-weight:700;background:#f1f5f9;border:1px solid #cbd5e1;color:#475569}
 </style>
 </head>
 <body>
@@ -420,10 +435,11 @@ body{display:flex;flex-direction:column}
       <div class="workspace">
         <aside class="leftpane">
           <div class="lefthead">
-            <div class="row" style="margin-bottom:6px">
-              <select id="corpSelect" class="corpsel" title="按企业筛选会话，彻底告别不同企业混在一起">
+            <div class="row" style="margin-bottom:6px;gap:6px">
+              <select id="corpSelect" class="corpsel" style="flex:1;min-width:0" title="按企业筛选会话，彻底告别不同企业混在一起">
                 <option value="">🏢 全部企业</option>
               </select>
+              <button type="button" class="syncchip" id="corpSyncChip" style="display:none" title="点击开启或关闭当前企业的后台自动同步（关闭后零读盘，手动点刷新仍可随时拉新）">🟢 同步开</button>
             </div>
             <div class="row">
               <input type="search" id="search" placeholder="搜群名 / 人名 / 备注；空格表示同时包含，/ 表示并集">
@@ -609,7 +625,15 @@ body{display:flex;flex-direction:column}
 </div>
 
 <div class="acctpop" id="acctPop">
-  <div class="acctpophead">账号明细 <button class="fbtn" id="btnAcctPopClose">关闭 ×</button></div>
+  <div class="acctpophead">企业账号与同步控制 <button class="fbtn" id="btnAcctPopClose">关闭 ×</button></div>
+  <div class="acct-tools">
+    <span class="small" id="acctSyncSummary">同步状态检测中…</span>
+    <div class="row" style="gap:5px;flex:none">
+      <button type="button" class="fbtn" id="btnSyncActiveOnly" title="仅保留当前有 AI 在办项目的企业开启后台同步，其余全部暂停以最大程度省资源">⚡ 仅同步在办企业</button>
+      <button type="button" class="fbtn" id="btnSyncAllOn">全部开启</button>
+      <button type="button" class="fbtn" id="btnSyncAllOff">全部暂停</button>
+    </div>
+  </div>
   <div class="grid" id="acct"></div>
   <div class="row" style="margin-top:10px"><span class="small" id="locked"></span></div>
 </div>
@@ -689,22 +713,47 @@ let msgTimer = null;
 function readCorpFilter(){
   try{ return String(localStorage.getItem('wecomCorpFilter')||''); }catch(e){ return ''; }
 }
+function isAccountSyncOn(aid){
+  const key=String(aid||'');
+  if(!key) return true;
+  const fromAcct=(S.accounts||[]).find(a=>String(a.id)===key);
+  if(fromAcct && typeof fromAcct.sync_enabled==='boolean') return fromAcct.sync_enabled;
+  const fromCorp=(S.corps||[]).find(c=>String(c.id)===key);
+  if(fromCorp && typeof fromCorp.sync_enabled==='boolean') return fromCorp.sync_enabled;
+  return true;
+}
+function updateCorpSyncChip(){
+  const chip=$('#corpSyncChip');
+  if(!chip) return;
+  if(!S.corpFilter){ chip.style.display='none'; return; }
+  const on=isAccountSyncOn(S.corpFilter);
+  chip.style.display='inline-flex';
+  chip.className='syncchip'+(on?'':' off');
+  chip.textContent=on?'🟢 同步开':'⏸ 同步关';
+  chip.title=on
+    ? '该企业后台自动同步已开启（点击暂停，可减轻卡顿；暂停后仍可手动点刷新拉新）'
+    : '该企业后台自动同步已暂停（零后台读盘；点击开启，或直接点「刷新列表」手动拉一次）';
+}
 function setCorpFilter(aid){
   S.corpFilter=String(aid||'');
   try{ localStorage.setItem('wecomCorpFilter', S.corpFilter); }catch(e){}
   const sel=$('#corpSelect');
   if(sel && sel.value!==S.corpFilter) sel.value=S.corpFilter;
+  updateCorpSyncChip();
   renderGroups();
   if(S._corpSyncTimer){ clearTimeout(S._corpSyncTimer); S._corpSyncTimer=null; }
   if(S.corpFilter){
     const targetAid=S.corpFilter;
-    api('/api/conversations?account='+encodeURIComponent(targetAid)).then(cv=>{
+    const syncOn=isAccountSyncOn(targetAid);
+    api('/api/conversations'+(syncOn?('?account='+encodeURIComponent(targetAid)):'')).then(cv=>{
       if(cv && Array.isArray(cv.conversations)) mergeConversationsState(cv, {allowEmpty:false});
     }).catch(()=>{});
-    S._corpSyncTimer=setTimeout(()=>{
-      S._corpSyncTimer=null;
-      if(S.corpFilter===targetAid) pollConversationsSilent();
-    }, 1500);
+    if(syncOn){
+      S._corpSyncTimer=setTimeout(()=>{
+        S._corpSyncTimer=null;
+        if(S.corpFilter===targetAid) pollConversationsSilent();
+      }, 1500);
+    }
   }
 }
 function renderCorpOptions(){
@@ -716,7 +765,10 @@ function renderCorpOptions(){
     try{ localStorage.setItem('wecomCorpFilter',''); }catch(e){}
   }
   const opts=[`<option value="">🏢 全部企业（${total} 个会话）</option>`].concat(
-    activeCorps.map(c=>`<option value="${esc(c.id)}">🏢 ${esc(c.corp_name||c.id)}（${Number(c.count)||0}）</option>`)
+    activeCorps.map(c=>{
+      const paused=(c.sync_enabled===false);
+      return `<option value="${esc(c.id)}">🏢 ${esc(c.corp_name||c.id)}（${Number(c.count)||0}${paused?' · 同步已关':''}）</option>`;
+    })
   ).join('');
   const sel=$('#corpSelect');
   if(sel){
@@ -729,6 +781,7 @@ function renderCorpOptions(){
     addSel.innerHTML=opts;
     if(prev && activeCorps.some(c=>String(c.id)===prev)) addSel.value=prev;
   }
+  updateCorpSyncChip();
 }
 function mergeConversationsState(cv, opts){
   const list=cv.conversations||[];
@@ -1221,7 +1274,9 @@ function renderCodexList(d){
             <span class="orderbadge">#${String(p.order_no||0).padStart(2,'0')}</span>
             <span class="note-title">${esc(p.alias_note||p.name)}${p.alias_note?`<span class="orig"> (${esc(p.name)})</span>`:''}</span>
             <button class="editnote" data-act="rename-note" data-id="${esc(p.id)}" data-note="${esc(p.alias_note||'')}" title="改人话备注名（不改物理路径）">✏️ 改备注</button>
-            <span class="tag ok">${esc(p.status==='running'?'实时同步中':'已停止')}</span>
+            ${p.account_sync_paused
+              ? `<span class="pausedtag" title="该单子所属企业已关闭后台自动同步，可点右侧按钮恢复">⏸ 所属企业同步已暂停</span><button type="button" class="fbtn" data-act="resume-account-sync" data-id="${esc(p.id)}" data-accounts="${esc((p.paused_accounts||[]).join(','))}">恢复同步</button>`
+              : `<span class="tag ok">${esc(p.status==='running'?'实时同步中':'已停止')}</span>`}
             ${unsent?`<button type="button" class="unsentbadge clickable" data-act="mark-sent" data-id="${esc(p.id)}" data-count="${Number(p.stats&&p.stats.messages)||0}" title="点此标记已同步给 AI，一键清零红点">🔴 有 ${unsent} 条新消息未发 AI</button>`:''}
           </div>
           ${stageBarHtml}
@@ -1452,6 +1507,17 @@ async function codexAction(btn){
       showCodexPath(r.to,false);
       await codexStatus(); return;
     }
+    if(act==='resume-account-sync'){
+      const aids=String(btn.dataset.accounts||'').split(',').map(x=>x.trim()).filter(Boolean);
+      if(aids.length){
+        const states={}; aids.forEach(a=>{ states[a]=true; });
+        const r=await api('/api/account/sync',{states});
+        if(r && r.status) renderAccounts(r.status);
+        await pollConversationsSilent();
+        setMsg('已恢复所属企业后台自动同步');
+      }
+      await codexStatus(); return;
+    }
     if(act==='stop'){ await api('/api/codex/stop',{id}); setMsg('已停止同步，目录文件完整保留'); }
     await codexStatus();
   }catch(e){ setMsg(e.message,true); }
@@ -1671,27 +1737,94 @@ async function api(path, body, timeoutMs){
   return d;
 }
 
+async function toggleAccountSync(aid, enabled){
+  try{
+    const r=await api('/api/account/sync',{account:aid, enabled:!!enabled});
+    if(r && r.status) renderAccounts(r.status);
+    if(Array.isArray(S.corps)){
+      S.corps.forEach(c=>{ if(String(c.id)===String(aid)) c.sync_enabled=!!enabled; });
+      renderCorpOptions();
+    }
+    if(S.selected && String(S.selected.account)===String(aid)){
+      if(!enabled) setLiveState('该企业已暂停自动同步（点刷新可手动拉取）', 'idle');
+      else setLiveState('实时同步已恢复', 'liveok');
+    }
+    setMsg((enabled?'已开启':'已暂停')+'该企业后台自动同步');
+    if(S.lastCodexStatus) codexStatus().catch(()=>{});
+  }catch(e){ setMsg('切换企业同步开关失败：'+e.message, true); }
+}
+async function batchAccountSync(mode){
+  try{
+    const r=await api('/api/account/sync',{mode});
+    if(r && r.status) renderAccounts(r.status);
+    await pollConversationsSilent().catch(()=>{});
+    if(S.selected && !isAccountSyncOn(S.selected.account)){
+      setLiveState('该企业已暂停自动同步（点刷新可手动拉取）', 'idle');
+    }
+    const label = mode==='active_projects_only'
+      ? `已切换为节能模式：仅 ${r.enabled_count}/${r.total_count} 家在办企业开启同步`
+      : (mode==='all_on' ? '已开启全部企业后台自动同步' : '已暂停全部企业后台自动同步（零后台读盘）');
+    setMsg(label);
+    if(S.lastCodexStatus) codexStatus().catch(()=>{});
+  }catch(e){ setMsg('批量更新同步开关失败：'+e.message, true); }
+}
+async function editAccountAlias(aid, currentName){
+  const next=prompt('请输入该企业的显示名称（留空则恢复自动识别）：', currentName||'');
+  if(next===null) return;
+  try{
+    const r=await api('/api/account/alias',{account:aid, corp_name:next.trim()});
+    if(r && r.status) renderAccounts(r.status);
+    await pollConversationsSilent().catch(()=>{});
+    setMsg('企业名称已更新为：'+(r.corp_name||aid));
+  }catch(e){ setMsg('修改企业名称失败：'+e.message, true); }
+}
 function renderAccounts(st){
   const list=st.accounts||[];
   S.accounts=list;
-  $('#acct').innerHTML = list.map(a=>`
-    <div class="acct">
-      <div class="acct-top"><span class="dot ${a.online?'ok':'off'}"></span><b>🏢 ${esc(a.corp_name||a.id)}</b>
-        ${a.self_name?`<span class="small">(${esc(a.self_name)})</span>`:''}
-        <span class="tag ${a.online?'ok':'off'}">${a.online?'已解锁 · 在线':'不可用'}</span>
-        <span class="tag ${a.source && a.source!=='宿主机'?'ok':''}">${esc(a.source||'宿主机')}</span></div>
-      <div class="acct-meta"><span class="mono">${esc(a.id)}</span> · ${a.conversations} 个会话 · ${a.db_mb} MB · 最后写入 ${esc(a.last_write||'—')}</div>
-      ${a.source && a.source!=='宿主机'?`<div class="acct-meta" style="color:#1d4ed8">📦 ${esc(a.source_root||a.source)}</div>`:''}
-    </div>`).join('') || '<div class="hint">未配置账号</div>';
+  const syncOn=list.filter(a=>a.sync_enabled!==false).length;
+  const sumEl=$('#acctSyncSummary');
+  if(sumEl){
+    sumEl.textContent=`⚡ 当前开启同步：${syncOn} / ${list.length} 家企业（关闭的企业零后台读盘）`;
+  }
+  const acctEl=$('#acct');
+  if(acctEl){
+    acctEl.innerHTML = list.map(a=>{
+      const on=(a.sync_enabled!==false);
+      const ap=Number(a.active_projects)||0;
+      return `
+      <div class="acct ${on?'':'paused'}">
+        <div class="acct-top"><span class="dot ${a.online?'ok':'off'}"></span><b>🏢 ${esc(a.corp_name||a.id)}</b>
+          ${a.self_name?`<span class="small">(${esc(a.self_name)})</span>`:''}
+          <button type="button" class="editnote" data-edit-alias="${esc(a.id)}" data-cur-name="${esc(a.custom_corp_name||a.corp_name||'')}" title="自定义该企业显示名称">✏️</button>
+          <span class="tag ${a.online?'ok':'off'}">${a.online?'已解锁 · 在线':'不可用'}</span>
+          ${ap>0?`<span class="tag ok" title="当前有 ${ap} 个运行中的 AI 在办项目">🔥 ${ap} 个在办</span>`:''}
+          <span class="tag ${a.source && a.source!=='宿主机'?'ok':''}">${esc(a.source||'宿主机')}</span>
+          <button type="button" class="acct-sync-btn ${on?'':'off'}" data-toggle-sync="${esc(a.id)}" data-next="${on?'0':'1'}" title="${on?'点击暂停该企业后台自动同步以防卡顿':'点击开启该企业后台自动同步'}">${on?'🟢 自动同步中':'⏸ 已暂停同步'}</button>
+        </div>
+        <div class="acct-meta"><span class="mono">${esc(a.id)}</span> · ${a.conversations} 个会话 · ${a.db_mb} MB · 最后写入 ${esc(a.last_write||'—')}</div>
+        ${a.source && a.source!=='宿主机'?`<div class="acct-meta" style="color:#1d4ed8">📦 ${esc(a.source_root||a.source)}</div>`:''}
+      </div>`;
+    }).join('') || '<div class="hint">未配置账号</div>';
+    if(acctEl.querySelectorAll){
+      Array.from(acctEl.querySelectorAll('[data-toggle-sync]')).forEach(btn=>btn.addEventListener('click',()=>{
+        btn.disabled=true;
+        toggleAccountSync(btn.dataset.toggleSync, btn.dataset.next==='1');
+      }));
+      Array.from(acctEl.querySelectorAll('[data-edit-alias]')).forEach(btn=>btn.addEventListener('click',()=>{
+        editAccountAlias(btn.dataset.editAlias, btn.dataset.curName||'');
+      }));
+    }
+  }
   const online=list.filter(a=>a.online).length;
   const total=st.total_accounts||list.length||0;
-  $('#btnAcctPop').textContent = online+'/'+total+' 账号在线 ▾';
-  $('#wecom').textContent = st.wecom_running ? '企业微信运行中' : '未检测到企业微信进程';
-  $('#wecomDot').className = 'dot '+(st.wecom_running?'ok':'off');
-  $('#locked').textContent = st.locked_accounts && st.locked_accounts.length
+  if($('#btnAcctPop')) $('#btnAcctPop').textContent = `${online}/${total} 在线 · ${syncOn} 同步 ▾`;
+  if($('#wecom')) $('#wecom').textContent = st.wecom_running ? '企业微信运行中' : '未检测到企业微信进程';
+  if($('#wecomDot')) $('#wecomDot').className = 'dot '+(st.wecom_running?'ok':'off');
+  if($('#locked')) $('#locked').textContent = st.locked_accounts && st.locked_accounts.length
     ? '还有 '+st.locked_accounts.length+' 个账号未解锁：在企微里登录/切换后点「重新扫描」'
     : '全部账号已解锁';
-  $('#exportRoot').textContent = st.export_root || '';
+  if($('#exportRoot')) $('#exportRoot').textContent = st.export_root || '';
+  updateCorpSyncChip();
 }
 
 function searchTokens(raw){
@@ -1822,12 +1955,16 @@ function buildMsgUrl(){
   return url;
 }
 
-async function loadMessages(){
+async function loadMessages(retryCount){
   if(!S.selected) return;
-  const g=S.selected, seq=++S.loadSeq;
+  const retries=Number(retryCount)||0;
+  const g=S.selected;
+  const seq = retries===0 ? (++S.loadSeq) : S.loadSeq;
   const list=$('#msgList');
-  list.innerHTML='<div class="hint">正在读取并清洗消息…</div>';
-  $('#moreWrap').style.display='none';
+  if(retries===0){
+    list.innerHTML='<div class="hint">正在读取并清洗消息…</div>';
+    $('#moreWrap').style.display='none';
+  }
   let done=false;
   const fail=(message)=>{
     if(done || seq!==S.loadSeq) return;
@@ -1836,7 +1973,7 @@ async function loadMessages(){
     list.innerHTML='<div class="hint errtext">读取失败：'+esc(msg)+
       '<br><button class="fbtn" id="btnRetryMsgs" style="margin-top:6px">重试加载</button></div>';
     const rb=$('#btnRetryMsgs');
-    if(rb) rb.addEventListener('click',()=>loadMessages());
+    if(rb) rb.addEventListener('click',()=>loadMessages(0));
     setMsg('消息读取失败：'+msg,true);
     S.messages=[]; S.selIds=new Set(); updateSelStat();
   };
@@ -1845,6 +1982,11 @@ async function loadMessages(){
     const r=await api(buildMsgUrl(), undefined, 40000);
     if(seq!==S.loadSeq || S.selected!==g) return;   // 防抖/切群后丢弃过期响应
     done=true;
+    if(r && r.pending && retries < 15){
+      list.innerHTML='<div class="hint">首次打开该会话，正在后台极速建立索引，马上展示…（'+(retries+1)+'/15）</div>';
+      setTimeout(()=>{ if(seq===S.loadSeq && S.selected===g) loadMessages(retries+1); }, 1200);
+      return;
+    }
     S.messages=r.messages||[];
     S.lastId=r.last_id||'';
     S.selIds = restoreSelFor(S.selected, S.messages);
@@ -1852,7 +1994,11 @@ async function loadMessages(){
     const win = r.from || r.to ? `（${r.from||'最早'} ~ ${r.to||'现在'}）` : '（全部时间）';
     $('#selInfo').innerHTML = `当前选中：<b>${esc(g.name)}</b> <span class="mono">${esc(g.id)}</span><br>
       <span class="small">筛选结果 ${r.count} / ${r.total} 条，时间正序 ${win}</span>`;
-    setLiveState('实时同步中 · 上次更新 '+(S.liveAt||'刚刚'), 'liveok');
+    if(!isAccountSyncOn(g.account)){
+      setLiveState('该企业已暂停自动同步（点刷新可手动拉取）', 'idle');
+    }else{
+      setLiveState('实时同步中 · 上次更新 '+(S.liveAt||'刚刚'), 'liveok');
+    }
   }catch(e){ fail(e && e.message ? e.message : String(e)); }
   finally{ clearTimeout(watchdog); }
 }
@@ -1952,6 +2098,10 @@ function renderMsgList(reset){
 async function pollChanges(){
   if(!S.selected || S.liveBusy) return;
   const g=S.selected;
+  if(!isAccountSyncOn(g.account)){
+    setLiveState('该企业已暂停自动同步（点刷新可手动拉取）', 'idle');
+    return;
+  }
   S.liveBusy=true;
   try{
     const r=await api('/api/changes?cid='+encodeURIComponent(g.id)+
@@ -1959,8 +2109,18 @@ async function pollChanges(){
                       '&last_id='+encodeURIComponent(S.lastId));
     if(!r.ok) throw new Error(r.error||'检查失败');
     S.liveAt=r.last_updated;
+    if(r.paused){
+      setLiveState('该企业已暂停自动同步（点刷新可手动拉取）', 'idle');
+      return;
+    }
+    if(r.method==='syncing'){
+      setLiveState('后台增量同步中 · '+r.last_updated, 'idle');
+      if(r.changed && S.selected===g && !document.hidden) await mergeMessages();
+      setTimeout(()=>{ if(S.selected===g && !document.hidden) guarded('changes', pollChanges); }, 3000);
+      return;
+    }
     setLiveState('实时同步中 · 上次更新 '+r.last_updated,
-                 r.method==='pending'?'idle':'liveok');
+                 (r.method==='pending'||r.busy)?'idle':'liveok');
     if(r.changed && S.selected===g && !document.hidden) await mergeMessages();
   }catch(e){ setLiveState('实时同步暂时不可用：'+e.message, 'off'); }
   finally{ S.liveBusy=false; }
@@ -2350,12 +2510,19 @@ function onSearchInput(){
 
 $('#search').addEventListener('input', onSearchInput);
 if($('#corpSelect')) $('#corpSelect').addEventListener('change', e=>setCorpFilter(e.target.value));
+if($('#corpSyncChip')) $('#corpSyncChip').addEventListener('click', ()=>{
+  if(!S.corpFilter) return;
+  toggleAccountSync(S.corpFilter, !isAccountSyncOn(S.corpFilter));
+});
+if($('#btnSyncActiveOnly')) $('#btnSyncActiveOnly').addEventListener('click', ()=>batchAccountSync('active_projects_only'));
+if($('#btnSyncAllOn')) $('#btnSyncAllOn').addEventListener('click', ()=>batchAccountSync('all_on'));
+if($('#btnSyncAllOff')) $('#btnSyncAllOff').addEventListener('click', ()=>batchAccountSync('all_off'));
 if($('#addScopeCorp')) $('#addScopeCorp').addEventListener('change', ()=>renderAddScopeList());
 $('#btnRescan').addEventListener('click', doRescan);
 $('#btnReload').addEventListener('click', async ()=>{
   const b=$('#btnReload');
   if(b.disabled) return;
-  b.disabled=true; setMsg(S.corpFilter?'正在刷新当前企业…':'正在刷新全部企业…');
+  b.disabled=true; setMsg(S.corpFilter?'正在刷新当前企业…':'正在刷新已开启同步的企业…');
   try{
     const t=await api('/api/refresh',{account: S.corpFilter || ''});
     await waitTask(t.task_id, 180000);

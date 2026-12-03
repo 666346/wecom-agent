@@ -236,13 +236,13 @@ def task_export(emit, cid, account, name, ids, zip_mode="timestamp", lite_mode="
 
 
 def task_refresh(emit, account=""):
-    """异步刷新会话列表：HTTP 入口 <0.1s 返回 task_id，不阻塞请求线程。"""
+    """异步刷新会话列表：HTTP 入口 <0.1s 返回 task_id，仅失效指定企业缓存，不波及他账号。"""
     aid = str(account or "").strip()
-    emit("正在刷新当前企业会话与媒体缓存…" if aid else "正在刷新全部企业会话与媒体缓存…")
+    emit("正在刷新当前企业会话与媒体缓存…" if aid else "正在刷新已开启同步的企业会话与媒体缓存…")
     cfg = T.load_config()
-    T.invalidate_media_caches()
+    T.invalidate_media_caches(accounts=[aid] if aid else None)
     result = T.list_conversations(cfg, force=True, account=aid)
-    scope = f"（企业 {aid}）" if aid else "（全部企业）"
+    scope = f"（企业 {aid}）" if aid else "（已开启同步的企业）"
     log(f"[ui] 会话与媒体缓存已刷新{scope}：{result['count']} 个会话")
     return {"count": result["count"], "account": aid}
 
@@ -257,17 +257,15 @@ def _trigger_bg_wal_sync(cfg, account_id):
     aid = str(account_id or "").strip()
     if not aid:
         return
+    acc = next((a for a in (cfg.get("accounts") or []) if str(a.get("id")) == aid), None)
+    if acc is None or not T.is_account_sync_enabled(acc):
+        return
     now = time.monotonic()
     with _BG_WAL_LOCK:
         if aid in _BG_WAL_INFLIGHT or now - _BG_WAL_LAST.get(aid, 0.0) < 15.0:
             return
         _BG_WAL_LAST[aid] = now
         _BG_WAL_INFLIGHT.add(aid)
-    acc = next((a for a in (cfg.get("accounts") or []) if str(a.get("id")) == aid), None)
-    if acc is None:
-        with _BG_WAL_LOCK:
-            _BG_WAL_INFLIGHT.discard(aid)
-        return
 
     def _run():
         try:
@@ -775,6 +773,31 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(T.watch_set(body.get("ids") or []))
                 if path == "/api/sync-control":
                     return self._json({"enabled": set_sync(bool(body.get("enabled")))})
+                if path == "/api/account/sync":
+                    mode = body.get("mode")
+                    states = body.get("states")
+                    if mode or isinstance(states, dict):
+                        res = T.set_accounts_sync_batch(mode=mode, states=states)
+                        log(f"[ui] 批量更新企业同步开关（mode={res.get('mode')}）："
+                            f"{res.get('enabled_count')}/{res.get('total_count')} 家企业开启同步")
+                    else:
+                        aid = str(body.get("account") or "").strip()
+                        enabled = bool(body.get("enabled"))
+                        res = T.set_account_sync(aid, enabled)
+                        log(f"[ui] 企业 {aid} 自动同步已{'开启' if enabled else '暂停'}")
+                    if res.get("status"):
+                        with _STATUS_LOCK:
+                            _STATUS_CACHE.update({"at": time.time(), "data": res["status"]})
+                    return self._json(res)
+                if path == "/api/account/alias":
+                    aid = str(body.get("account") or "").strip()
+                    corp_name = str(body.get("corp_name") or "").strip()
+                    res = T.set_account_alias(aid, corp_name)
+                    log(f"[ui] 企业 {aid} 显示名称已更新为：{res.get('corp_name')}")
+                    if res.get("status"):
+                        with _STATUS_LOCK:
+                            _STATUS_CACHE.update({"at": time.time(), "data": res["status"]})
+                    return self._json(res)
                 if path == "/api/open-folder":
                     return self._json(T.open_folder(body.get("path") or ""))
                 if path == "/api/prune-cache":
@@ -1009,11 +1032,16 @@ def main():
 
         threading.Thread(target=codex_worker, daemon=True).start()
 
-        # 温和低优先后台预热侧车索引与在办会话快照（每条间隔 50ms 让出磁盘与 CPU，不卡前台）
+        # 温和低优先后台预热侧车索引与在办会话快照（仅预热已开启同步的企业，每条间隔 50ms 让出磁盘与 CPU）
         try:
             _cfg_warm = _cfg_boot or T.load_config()
             for _acc in _cfg_warm.get("accounts") or []:
-                T._ensure_message_index(_acc, _cfg_warm)
+                if not T.is_account_sync_enabled(_acc):
+                    continue
+                try:
+                    T._ensure_message_index(_acc, _cfg_warm)
+                except Exception:
+                    pass
                 time.sleep(0.03)
             _warm_t0 = time.perf_counter()
             _seen = set()
@@ -1024,11 +1052,17 @@ def main():
                     _aid, _cid = str(_entry.get("account") or ""), str(_entry.get("cid") or "")
                     if (_aid, _cid) in _seen or not _cid:
                         continue
-                    _seen.add((_aid, _cid))
                     _acc = T._find_acc(_cfg_warm, _aid)
-                    if _acc:
+                    if not _acc or not T.is_account_sync_enabled(_acc):
+                        continue
+                    _seen.add((_aid, _cid))
+                    try:
                         T._message_index(_cfg_warm, _acc, _cid, allow_stale=False, background=True)
-                        time.sleep(0.05)
+                    except T.BusySkip:
+                        time.sleep(0.2)
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
             log(f"[msg-index] 后台温和预热 {len(_seen)} 个会话完成"
                 f"（{time.perf_counter() - _warm_t0:.1f}s）")
         except Exception as exc:

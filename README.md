@@ -1,6 +1,6 @@
 # WeCom AI 工作台（WeCom Agent Workbench）
 
-[![Release](https://img.shields.io/badge/Release-v2.6.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.6.0)
+[![Release](https://img.shields.io/badge/Release-v2.7.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.7.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
@@ -15,7 +15,8 @@
 ## 核心能力
 
 ### 1. 一屏工作台 & 多企业管理（Tab 1）
-- **企业筛选与多账号管理**：自动从本地 `user.db` 解析多账号真实企业名称，支持左侧「全部企业 / 单企业」一键过滤；顶部账号弹窗清晰列出各企业在线状态、会话数与库大小。
+- **企业级信息同步独立开关 + 自定义企业别名（v2.7.0）**：每家企业均可独立开启/暂停后台自动同步（顶部账号管理弹窗 + 左侧企业下拉旁快捷胶囊两处直达），并提供「**⚡ 仅同步在办企业** / 全部开启 / 全部暂停」一键节能模式；关闭的企业在 6 条后台链路（3 秒在办监控、10 秒消息轮询、后台 WAL 同步、5 分钟定时同步、启动预热、刷新全部企业）彻底跳过实现**零后台读盘与零解密**，同时保留切过去秒看历史缓存与手动点「刷新列表」按需单次拉新的自由度；支持一键自定义企业备注名（解决空表账号回退尾号辨识困难）。
+- **企业筛选与多账号管理**：自动从本地 `user.db` 解析多账号真实企业名称，支持左侧「全部企业 / 单企业」一键过滤；顶部账号弹窗清晰列出各企业在线状态、在办项目数、会话数与库大小。
 - **同步后自动清场 + 防串单确认（v2.3.0）**：点击「同步到反重力 / Codex」成功后自动清空左侧多选复选框、底部已选药丸与项目名输入框；同时勾选 `≥2` 个客户群或跨企业多会话时自动弹出防串单二次确认框。
 - **新建群 / 群改名秒级识别（v2.2.0）**：独立原子解密同步 `session.db` 与 `user.db`（自动合并 `-wal` 未落盘事务），切换企业 1.5 秒自动拉新，单企业刷新 `<0.5s`，`/api/conversations` 采用单账号文件水印内存缓存（轮询 `<20ms`）。
 - **三档相关性排序搜索 & 按序打包导出**：支持空格「同时包含」与 `/`「并集」三档相关性置顶，自动展开合并转发、SILK 转 MP3、`docx/xlsx/pdf/txt` 文档正文（带 LRU 水印缓存）与 MD5 去重。
@@ -52,7 +53,14 @@
 
 ## 版本更新记录
 
-### v2.6.0（当前最新 · 单实例硬锁 + 防白嫖水印 + 需求版本水位红绿灯 + 秒级启动）
+### v2.7.0（当前最新 · 企业级信息同步开关 + 根治 20 秒超时与 70 秒看门狗停滞）
+- **新增企业级信息同步独立开关与自定义别名**：新增 `POST /api/account/sync` 与 `POST /api/account/alias`，支持单企业独立开/关、`active_projects_only`（⚡ 仅同步在办企业）/ 全部开启 / 全部暂停批量模式，以及任意企业自定义备注名（彻底解决空表账号回退尾号辨识难）；顶部账号弹窗、Tab 1 左侧企业下拉旁同步胶囊、Tab 2 暂停提醒与一键恢复全面联动。
+- **6 条后台链路彻底零读盘硬隔离**：关闭同步的企业在 `codex_tick`、`_trigger_bg_wal_sync`、`/api/changes`、5 分钟 `sync`、`_boot_warmup` 与「刷新全部企业」中全部强制跳过（0 读盘 / 0 解密），但仍可秒看历史缓存并通过单企业「刷新列表」按需手动拉新。
+- **彻底根治 20 秒请求超时与「实时同步暂时不可用」**：`sync_live_db` 引入按账号单飞互斥锁（`_sync_acct_lock_for`）消除 5 路并发写踩踏，WAL 增量补丁去除高频同步 `os.fsync()` 并将 `PRAGMA quick_check` 改为 60 秒节流抽检；`/api/changes` 全面改为纯只读查询 + 异步单飞唤醒（实测 `12~24ms` 返回，永不超 20 秒）。
+- **彻底根治 32~63 秒读消息卡顿与首次空屏**：`_message_index(allow_stale=True)` 命中内存旧快照直接 `<20ms` 毫秒直返（跳过 HTTP 线程里的同步索引与 Cache 扫描）；前端 `loadMessages()` 完整支持 `r.pending` 自动 1.2 秒无感续拉，新冒出的私聊/新群秒建秒现。
+- **彻底根治 60~75 秒目录枚举看门狗停滞**：`_cache_dir_fingerprint` 新增 5 秒内存 TTL + 30 秒目录 `mtime_ns` 快速预检（二次命中 `0.01ms`），`task_refresh` 修复为仅失效指定单企业缓存，并对超过 24 小时无新消息的陈旧项目自动切换 30 秒低频省电检查。
+
+### v2.6.0（单实例硬锁 + 防白嫖水印 + 需求版本水位红绿灯 + 秒级启动）
 - **根治双开互殴与反重力严重卡顿**：`web_app.py` 引入 Windows 命名互斥锁（`Local\WeComAIWorkbench_8765_SingleInstance`）+ Windows 平台强制 `SO_EXCLUSIVEADDRUSE`（关闭 `SO_REUSEADDR` 同端口多绑），从内核层彻底杜绝两个 `web_app.py` 实例同时抢绑 `8765` 端口引发的磁盘 I/O 风暴与系统内存耗尽。
 - **彻底修复 `launch_web.vbs` 23 行 `800A0046 没有权限` 弹窗**：`launch_web.vbs` 与 `startup_daemon.vbs` 改用按行即开即关 + `On Error Resume Next` 容错写日志，消除 29 秒独占锁冲突；连点 3 次并发启动 100% 静默零报错。
 - **启动提速 38 倍 & 重扫防卡死**：启动清扫与 26 会话预热改为后台温和异步线程，`/api/health` 就绪时间从 `201s` 压降至 **`~5s`**；`rescan()` 智能跳过未变动冷账号且 `/api/rescan` 设 `hold_front_busy=False` + 360s 硬超时，不再僵死占用全局前台锁；新增 `discover_wxwork_roots()` 30s TTL 缓存与 `_load_names()` `user.db` 文件签名缓存。

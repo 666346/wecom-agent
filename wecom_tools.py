@@ -1009,12 +1009,23 @@ def _sync_locked(cfg, force=False, background=False):
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     old = state.get("fingerprints", {})
     fps = {}
+    enabled_aids = {
+        str(a.get("id")) for a in cfg.get("accounts", []) if is_account_sync_enabled(a)
+    }
     for acc in cfg["accounts"]:
+        aid = str(acc["id"])
+        if background and aid not in enabled_aids:
+            fps[aid] = old.get(aid, "")
+            continue
         try:
-            fps[acc["id"]] = fingerprint(acc, cfg)
+            fps[aid] = fingerprint(acc, cfg)
         except OSError:
-            fps[acc["id"]] = ""
-    changed = {a["id"] for a in cfg["accounts"] if fps[a["id"]] != old.get(a["id"])}
+            fps[aid] = ""
+    changed = {
+        a["id"] for a in cfg["accounts"]
+        if (not background or str(a["id"]) in enabled_aids)
+        and fps[a["id"]] != old.get(a["id"])
+    }
 
     cids = parse_watch()
     if not cids:
@@ -1046,6 +1057,10 @@ def _sync_locked(cfg, force=False, background=False):
         acc, name = (locate_cached(cfg, cid) if background else locate(cfg, cid))
         if not acc:
             errors.append(f"{cid}: 未在任何已解锁账号的会话列表中找到")
+            continue
+        if background and not is_account_sync_enabled(acc):
+            results.append({"conversation_id": cid, "skipped": True, "account": acc["id"],
+                            "name": name, "reason": "account_sync_paused"})
             continue
         if not force and acc["id"] not in changed:
             results.append({"conversation_id": cid, "skipped": True, "account": acc["id"], "name": name})
@@ -3299,17 +3314,30 @@ def _schedule_message_rebuild(cfg, acc, cid):
 
 
 def _message_index(cfg, acc, cid, allow_stale=False, background=False):
-    """全量清洗后的消息（时间正序）；只读接口可用旧快照 + 后台重建。"""
+    """全量清洗后的消息（时间正序）；只读接口有快照时毫秒级先返旧快照并后台核对重建，绝不阻塞 HTTP。"""
     db = _dec_message_db(acc, cfg)
     source = Path(acc["data_dir"]) / "message.db"
+    key = (str(acc["id"]), str(cid))
+    quick_sig = (
+        _stat_sig_stable(db), _stat_sig_stable(str(db) + "-wal"),
+        _stat_sig_stable(source), _stat_sig_stable(str(source) + "-wal"),
+        _dec_version(acc),
+    )
+    if allow_stale:
+        # 极速直返路径：已有内存快照时绝不在 HTTP 线程里跑 _codex_conv_peak 或扫 3000+ Cache 文件
+        with _MSG_INDEX_LOCK:
+            hit = _MSG_INDEX.get(key)
+            if hit is not None:
+                _MSG_INDEX[key] = _MSG_INDEX.pop(key)   # 命中移到 LRU 末尾
+        if hit is not None:
+            if tuple(hit[0][:5]) != quick_sig:
+                _schedule_message_rebuild(cfg, acc, cid)
+            return hit[1]
     # 稳定水印：文件大小 + 该会话 (MAX(message_id), COUNT(*)) + 缓存目录条目。
     # 企微会持续 touch 原库/WAL/Cache 的 mtime_ns，若纳入缓存键会导致每次
     # /api/messages 都全量重建（压测中 8 秒超时）；真实新消息由 MAX/COUNT 感知。
     peak = _codex_conv_peak(cfg, acc, cid) or [0, 0]
-    stamp = (_stat_sig_stable(db), _stat_sig_stable(str(db) + "-wal"),
-             _stat_sig_stable(source), _stat_sig_stable(str(source) + "-wal"),
-             _dec_version(acc), tuple(peak), _cache_dir_fingerprint(acc, cfg))
-    key = (acc["id"], str(cid))
+    stamp = quick_sig + (tuple(peak), _cache_dir_fingerprint(acc, cfg))
     with _MSG_INDEX_LOCK:
         hit = _MSG_INDEX.get(key)
         if hit and hit[0] == stamp:
@@ -3594,10 +3622,129 @@ _GENERIC_DEPT_NAMES = {
 _CORP_SUFFIX_RE = re.compile(r"(的设计师互联|的互联企业|的设计师企业|互联企业)$")
 
 
+_CONFIG_IO_LOCK = threading.RLock()
+
+
+def is_account_sync_enabled(acc):
+    """企业级后台自动同步开关：默认 True 兼容老配置，关闭后 6 条后台链路彻底跳过（0 读盘/0 解密）。"""
+    if not isinstance(acc, dict):
+        return False
+    return bool(acc.get("sync_enabled", True))
+
+
+def _active_project_counts_by_account(cfg):
+    """统计每家企业当前处于运行中（running）的 AI 在办项目数量。"""
+    counts = {}
+    for proj in (cfg.get("codex_projects") or []):
+        if proj.get("status") != "running":
+            continue
+        for aid in set(str(a) for a in (proj.get("accounts") or []) if a):
+            counts[aid] = counts.get(aid, 0) + 1
+    return counts
+
+
+def set_account_sync(account_id, enabled):
+    """单企业独立开关后台自动同步并持久化到 config.json。"""
+    aid = str(account_id or "").strip()
+    if not aid:
+        raise ValueError("缺少企业账号 ID")
+    flag = bool(enabled)
+    with _CONFIG_IO_LOCK:
+        cfg = load_config()
+        target = next((a for a in (cfg.get("accounts") or []) if str(a.get("id")) == aid), None)
+        if target is None:
+            raise RuntimeError(f"账号 {aid} 不在配置中")
+        target["sync_enabled"] = flag
+        save_config(cfg)
+    if flag:
+        _CODEX_PENDING_COOLDOWN.pop(aid, None)
+        _CODEX_LAST_ACCOUNT_SIG.pop(aid, None)
+    return {"ok": True, "account": aid, "sync_enabled": flag, "status": account_status(load_config())}
+
+
+def set_accounts_sync_batch(mode=None, states=None):
+    """批量设置企业级同步开关：支持 active_projects_only（仅开启有在办项目的企业）/ all_on / all_off 或显式字典。"""
+    with _CONFIG_IO_LOCK:
+        cfg = load_config()
+        accounts = cfg.get("accounts") or []
+        proj_counts = _active_project_counts_by_account(cfg)
+        changed = []
+        mode_str = str(mode or "").strip().lower()
+        if mode_str == "active_projects_only":
+            active_aids = {aid for aid, cnt in proj_counts.items() if cnt > 0}
+            for acc in accounts:
+                aid = str(acc.get("id") or "")
+                new_val = (aid in active_aids) if active_aids else bool(acc.get("sync_enabled", True))
+                if bool(acc.get("sync_enabled", True)) != new_val or "sync_enabled" not in acc:
+                    acc["sync_enabled"] = new_val
+                    changed.append(aid)
+        elif mode_str in ("all_on", "all_off"):
+            new_val = (mode_str == "all_on")
+            for acc in accounts:
+                aid = str(acc.get("id") or "")
+                if bool(acc.get("sync_enabled", True)) != new_val or "sync_enabled" not in acc:
+                    acc["sync_enabled"] = new_val
+                    changed.append(aid)
+        elif isinstance(states, dict):
+            for acc in accounts:
+                aid = str(acc.get("id") or "")
+                if aid in states:
+                    new_val = bool(states[aid])
+                    if bool(acc.get("sync_enabled", True)) != new_val or "sync_enabled" not in acc:
+                        acc["sync_enabled"] = new_val
+                        changed.append(aid)
+        else:
+            raise ValueError("无效的批量模式，支持 active_projects_only / all_on / all_off 或 states 字典")
+        save_config(cfg)
+    for aid in changed:
+        _CODEX_PENDING_COOLDOWN.pop(aid, None)
+        _CODEX_LAST_ACCOUNT_SIG.pop(aid, None)
+    fresh_status = account_status(load_config())
+    enabled_cnt = sum(1 for a in (fresh_status.get("accounts") or []) if a.get("sync_enabled", True))
+    return {
+        "ok": True,
+        "mode": mode_str or "custom",
+        "changed": changed,
+        "enabled_count": enabled_cnt,
+        "total_count": len(fresh_status.get("accounts") or []),
+        "status": fresh_status,
+    }
+
+
+def set_account_alias(account_id, corp_name):
+    """为任意企业账号设置或清空自定义备注名（解决空表账号回退「企业 2867」无法辨识的问题）。"""
+    aid = str(account_id or "").strip()
+    if not aid:
+        raise ValueError("缺少企业账号 ID")
+    alias = re.sub(r"[\r\n\t]+", " ", str(corp_name or "")).strip()[:40]
+    with _CONFIG_IO_LOCK:
+        cfg = load_config()
+        target = next((a for a in (cfg.get("accounts") or []) if str(a.get("id")) == aid), None)
+        if target is None:
+            raise RuntimeError(f"账号 {aid} 不在配置中")
+        if alias:
+            target["custom_corp_name"] = alias
+        else:
+            target.pop("custom_corp_name", None)
+        save_config(cfg)
+    _CORP_NAME_CACHE.pop(aid, None)
+    with _LIVE_CONVS_MERGE_LOCK:
+        _LIVE_CONVS_MERGE_CACHE.pop(aid, None)
+    cinfo = _resolve_account_corp_info(target)
+    return {
+        "ok": True,
+        "account": aid,
+        "corp_name": cinfo["corp_name"],
+        "custom_corp_name": alias,
+        "status": account_status(load_config()),
+    }
+
+
 def _resolve_account_corp_info(acc):
-    """从账号本地 user.db 顶层组织/用户信息自动解析真实企业名（带 mtime 缓存，<0.05ms）。"""
+    """从自定义别名或本地 user.db 顶层组织/用户信息自动解析真实企业名（带 mtime 缓存，<0.05ms）。"""
     aid = str(acc.get("id") or "")
-    explicit = str(acc.get("corp_name") or "").strip()
+    custom_alias = str(acc.get("custom_corp_name") or "").strip()
+    explicit = custom_alias or str(acc.get("corp_name") or "").strip()
     udb = Path(acc.get("decrypted_dir") or "") / "user.db"
     try:
         st = udb.stat()
@@ -3784,11 +3931,12 @@ _WXWORK_ALL_IDS_CACHE = {"at": 0.0, "ids": []}
 
 
 def account_status(cfg):
-    """给界面顶部用：每个账号的真实企业名、key/在线状态、会话数、库大小与最后写入。
+    """给界面顶部用：每个账号的真实企业名、key/在线状态、同步开关、在办项目数、会话数、库大小与最后写入。
 
     全程文件水印缓存 + 全共享只读库头（FILE_SHARE_ALL），稳态零打开企业微信原始库、零解析 JSON，
     彻底杜绝每 2~5 秒刷状态时与 WXWork.exe 争抢磁盘句柄。
     """
+    proj_counts = _active_project_counts_by_account(cfg)
     accounts = []
     for acc in cfg["accounts"]:
         mdb = Path(acc["data_dir"]) / "message.db"
@@ -3825,8 +3973,12 @@ def account_status(cfg):
         except Exception:
             conv_count = 0
         cinfo = _resolve_account_corp_info(acc)
+        aid = str(acc["id"])
         accounts.append({
-            "id": acc["id"], "corp_name": cinfo["corp_name"], "self_name": cinfo["self_name"],
+            "id": aid, "corp_name": cinfo["corp_name"], "self_name": cinfo["self_name"],
+            "custom_corp_name": str(acc.get("custom_corp_name") or ""),
+            "sync_enabled": is_account_sync_enabled(acc),
+            "active_projects": int(proj_counts.get(aid, 0)),
             "key_valid": key_valid, "online": bool(key_valid and mdb_stat is not None),
             "conversations": conv_count,
             "db_mb": round(mdb_stat.st_size / 1048576, 1) if mdb_stat is not None else 0,
@@ -3853,10 +4005,12 @@ def account_status(cfg):
         _WXWORK_ALL_IDS_CACHE["at"] = now_mono
         _WXWORK_ALL_IDS_CACHE["ids"] = all_ids
     unlocked = {a["id"] for a in accounts if a["key_valid"]}
+    sync_enabled_accounts = sum(1 for a in accounts if a.get("sync_enabled", True))
     running = _is_wxwork_running()
     return {"accounts": accounts, "locked_accounts": [i for i in all_ids if i not in unlocked],
             "wecom_running": running, "export_root": cfg["export_root"],
-            "total_accounts": len(all_ids)}
+            "total_accounts": len(all_ids),
+            "sync_enabled_accounts": sync_enabled_accounts}
 
 
 _LIVE_CONVS_MERGE_LOCK = threading.Lock()
@@ -3902,24 +4056,24 @@ def _list_account_convs_cached(acc, cinfo):
 
 def list_conversations(cfg, force=False, account=""):
     target_aid = str(account or "").strip()
+    proj_counts = _active_project_counts_by_account(cfg)
     rows = []
     corps = []
     if target_aid:
-        # 指定单个企业刷新（切换企业后点「刷新列表」）：仅刷新当前企业（<1s），其余企业走水印缓存
+        # 指定单个企业手动刷新（即使该企业已关闭后台自动同步，也允许按需手动单次破冰拉新），其余企业走水印缓存
         for acc in cfg.get("accounts") or []:
             aid = str(acc.get("id") or "")
+            cinfo = _resolve_account_corp_info(acc)
             if aid == target_aid:
                 try:
                     data = refresh(acc, cfg, force=force)
                 except Exception as exc:
                     print(f"跳过账号 {aid}: {exc}", file=sys.stderr)
                     data = {"account": aid, "conversations": []}
-                cinfo = _resolve_account_corp_info(acc)
                 merged = _merge_live_convs(acc, data.get("conversations") or [], cinfo["corp_name"])
                 with _LIVE_CONVS_MERGE_LOCK:
                     _LIVE_CONVS_MERGE_CACHE[aid] = (_account_convs_sig(acc, cinfo["corp_name"]), merged)
             else:
-                cinfo = _resolve_account_corp_info(acc)
                 merged = _list_account_convs_cached(acc, cinfo)
             rows.extend(merged)
             if merged or Path(acc.get("data_dir") or "").is_dir():
@@ -3927,24 +4081,38 @@ def list_conversations(cfg, force=False, account=""):
                     "id": aid,
                     "corp_name": cinfo["corp_name"],
                     "self_name": cinfo["self_name"],
+                    "sync_enabled": is_account_sync_enabled(acc),
+                    "active_projects": int(proj_counts.get(aid, 0)),
                     "count": len(merged),
                     "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
                 })
     else:
-        for acc, data in all_accounts(cfg, force=force):
+        # 刷新全部企业时：仅强制刷新已开启同步的企业，已暂停同步的冷企业走缓存（杜绝误拖 300MB 冷库重解）
+        for acc in cfg.get("accounts") or []:
             aid = str(acc.get("id") or "")
             cinfo = _resolve_account_corp_info(acc)
-            merged = _merge_live_convs(acc, data.get("conversations") or [], cinfo["corp_name"])
-            with _LIVE_CONVS_MERGE_LOCK:
-                _LIVE_CONVS_MERGE_CACHE[aid] = (_account_convs_sig(acc, cinfo["corp_name"]), merged)
+            if is_account_sync_enabled(acc):
+                try:
+                    data = refresh(acc, cfg, force=force)
+                    merged = _merge_live_convs(acc, data.get("conversations") or [], cinfo["corp_name"])
+                    with _LIVE_CONVS_MERGE_LOCK:
+                        _LIVE_CONVS_MERGE_CACHE[aid] = (_account_convs_sig(acc, cinfo["corp_name"]), merged)
+                except Exception as exc:
+                    print(f"跳过账号 {aid}: {exc}", file=sys.stderr)
+                    merged = _list_account_convs_cached(acc, cinfo)
+            else:
+                merged = _list_account_convs_cached(acc, cinfo)
             rows.extend(merged)
-            corps.append({
-                "id": aid,
-                "corp_name": cinfo["corp_name"],
-                "self_name": cinfo["self_name"],
-                "count": len(merged),
-                "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
-            })
+            if merged or Path(acc.get("data_dir") or "").is_dir():
+                corps.append({
+                    "id": aid,
+                    "corp_name": cinfo["corp_name"],
+                    "self_name": cinfo["self_name"],
+                    "sync_enabled": is_account_sync_enabled(acc),
+                    "active_projects": int(proj_counts.get(aid, 0)),
+                    "count": len(merged),
+                    "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
+                })
     rows.sort(key=lambda r: (-(r.get("last_timestamp") or 0), str(r.get("name", ""))))
     corps.sort(key=lambda c: (-c["last_timestamp"], -c["count"], c["corp_name"]))
     return {"count": len(rows), "conversations": rows, "corps": corps}
@@ -3952,17 +4120,21 @@ def list_conversations(cfg, force=False, account=""):
 
 def list_conversations_cached(cfg):
     """只读会话缓存快照 + dec/message_idx.db 毫秒级补全最新冒出的私聊/新群，绝不占锁阻塞。"""
+    proj_counts = _active_project_counts_by_account(cfg)
     rows = []
     corps = []
     for acc in cfg.get("accounts") or []:
+        aid = str(acc["id"])
         cinfo = _resolve_account_corp_info(acc)
         merged = _list_account_convs_cached(acc, cinfo)
         rows.extend(merged)
         if merged or Path(acc.get("data_dir") or "").is_dir():
             corps.append({
-                "id": str(acc["id"]),
+                "id": aid,
                 "corp_name": cinfo["corp_name"],
                 "self_name": cinfo["self_name"],
+                "sync_enabled": is_account_sync_enabled(acc),
+                "active_projects": int(proj_counts.get(aid, 0)),
                 "count": len(merged),
                 "last_timestamp": max((int(r.get("last_timestamp") or 0) for r in merged), default=0),
             })
@@ -4500,16 +4672,73 @@ def _cache_dirs_of(acc, cfg=None):
 
 
 _MONTH_DIR_RE = re.compile(r"^\d{4}-\d{2}$")
+_CACHE_FP_LOCK = threading.Lock()
+_CACHE_FP_CACHE = {}
 
 
-def _cache_dir_fingerprint(acc, cfg=None):
-    """稳定目录指纹：覆盖 File/Image/Video/Voice 近 2 个 YYYY-MM 月份子目录与 Temp。
+def _cache_dir_fingerprint(acc, cfg=None, ttl=5.0):
+    """稳定目录指纹（含 5s 内存 TTL + 30s 目录 mtime 预检）：覆盖 File/Image/Video/Voice 近 2 个月份与 Temp。
 
-    只比较「文件名 + 字节大小」（Windows os.scandir 零额外 stat 开销），不看目录 mtime_ns：
-    - 企微点开文档/图片/视频/语音落盘到 Cache\\<类别>\\YYYY-MM\\ 或 Temp 时，指纹毫秒级立刻变化；
-    - 过滤 ImageTranslate 等非月份干扰目录，避免字母排序挤掉 2026-11；
-    - 企微无意义 touch 目录 mtime 不会引起缓存抖动。
+    两层节流彻底根除 3000+ 文件目录高频枚举引发的 60~75s 看门狗停滞：
+    - 5 秒内重复调用直接命中内存指纹（<0.05ms，零磁盘扫描）；
+    - 30 秒内若各目标目录本身 mtime_ns 未变，复用上次目录指纹（零 os.scandir）；
+    - 企微落盘新图片/文件时 Windows NTFS 立刻更新目录 mtime_ns，下轮立即重算。
     """
+    aid = str(acc.get("id") or "")
+    now = time.monotonic()
+    if ttl > 0 and aid:
+        with _CACHE_FP_LOCK:
+            hit = _CACHE_FP_CACHE.get(aid)
+            if hit is not None and now - hit["at"] < ttl:
+                return hit["fp"]
+
+    media_buckets = ("Image", "File", "Video", "Voice", "Files", "Images")
+    target_folders = []
+    for root in _cache_dirs_of(acc, cfg):
+        if not root.is_dir():
+            continue
+        for sub in ("",) + media_buckets:
+            folder = root / sub if sub else root
+            if folder.is_dir():
+                target_folders.append(folder)
+        for bucket in media_buckets:
+            bdir = root / bucket
+            if not bdir.is_dir():
+                continue
+            try:
+                children = [p for p in bdir.iterdir() if p.is_dir()]
+            except OSError:
+                children = []
+            months = sorted((p for p in children if _MONTH_DIR_RE.match(p.name)),
+                            key=lambda p: p.name)[-2:]
+            temps = [p for p in children if p.name.lower() == "temp"]
+            picked = months + temps
+            if not months and children:
+                others = sorted(
+                    (p for p in children if p.name.lower() not in ("temp", "imagetranslate")),
+                    key=lambda p: p.name,
+                )[-2:]
+                picked = others + temps
+            for child in dict.fromkeys(picked):
+                target_folders.append(child)
+
+    dir_mtimes = []
+    for folder in target_folders:
+        try:
+            dir_mtimes.append((str(folder), folder.stat().st_mtime_ns))
+        except OSError:
+            dir_mtimes.append((str(folder), 0))
+    dir_mtimes_t = tuple(dir_mtimes)
+
+    if ttl > 0 and aid:
+        with _CACHE_FP_LOCK:
+            hit = _CACHE_FP_CACHE.get(aid)
+            if (hit is not None
+                    and hit["dir_mtimes"] == dir_mtimes_t
+                    and now - hit["full_at"] < 30.0):
+                hit["at"] = now
+                return hit["fp"]
+
     def entries_sig(folder):
         try:
             items = []
@@ -4526,41 +4755,20 @@ def _cache_dir_fingerprint(acc, cfg=None):
         except OSError:
             return "missing"
 
-    parts = []
-    media_buckets = ("Image", "File", "Video", "Voice", "Files", "Images")
-    for root in _cache_dirs_of(acc, cfg):
-        if not root.is_dir():
-            continue
-        for sub in ("",) + media_buckets:
-            folder = root / sub if sub else root
-            if folder.is_dir():
-                parts.append((str(folder), entries_sig(folder)))
-        for bucket in media_buckets:
-            bdir = root / bucket
-            if not bdir.is_dir():
-                continue
-            try:
-                children = [p for p in bdir.iterdir() if p.is_dir()]
-            except OSError:
-                children = []
-            months = sorted((p for p in children if _MONTH_DIR_RE.match(p.name)),
-                            key=lambda p: p.name)[-2:]
-            temps = [p for p in children if p.name.lower() == "temp"]
-            picked = months + temps
-            if not months and children:
-                # 兼容极少数非 YYYY-MM 分桶结构，排除 ImageTranslate 等辅助目录
-                others = sorted(
-                    (p for p in children if p.name.lower() not in ("temp", "imagetranslate")),
-                    key=lambda p: p.name,
-                )[-2:]
-                picked = others + temps
-            for child in dict.fromkeys(picked):
-                parts.append((str(child), entries_sig(child)))
-    return tuple(parts)
+    parts = tuple((str(folder), entries_sig(folder)) for folder in target_folders)
+    if aid:
+        with _CACHE_FP_LOCK:
+            _CACHE_FP_CACHE[aid] = {
+                "at": now,
+                "full_at": now,
+                "dir_mtimes": dir_mtimes_t,
+                "fp": parts,
+            }
+    return parts
 
 
 def invalidate_media_caches(accounts=None):
-    """「刷新列表」时清 Cache 文件索引与补扫目录缓存；传入 accounts 时仅失效指定账号，绝不打穿其它账号热缓存。"""
+    """「刷新列表」时清 Cache 文件索引与目录指纹缓存；传入 accounts 时仅失效指定账号，绝不打穿其它账号热缓存。"""
     # 不再 _MSG_INDEX.clear()：清空会逼下一条 /api/messages 在 HTTP 线程里
     # 全量重解析（压测 4~8 秒超时）。Cache 指纹变化会自行触发后台重建。
     if accounts:
@@ -4568,9 +4776,14 @@ def invalidate_media_caches(accounts=None):
         with _CACHE_INDEX_LOCK:
             for aid in aids:
                 _CACHE_INDEX_CACHE.pop(aid, None)
+        with _CACHE_FP_LOCK:
+            for aid in aids:
+                _CACHE_FP_CACHE.pop(aid, None)
         return
     with _CACHE_INDEX_LOCK:
         _CACHE_INDEX_CACHE.clear()
+    with _CACHE_FP_LOCK:
+        _CACHE_FP_CACHE.clear()
     with _EXTRA_SCAN_CACHE_LOCK:
         _EXTRA_SCAN_CACHE["at"] = 0.0
         _EXTRA_SCAN_CACHE["dirs_key"] = None
@@ -6495,196 +6708,267 @@ def _wal_committed(acc):
     return generation.hex(), commit_size or 0, committed
 
 
+_SYNC_ACCT_LOCKS_GUARD = threading.Lock()
+_SYNC_ACCT_LOCKS = {}
+_LAST_QC_AT = {}
+_BG_LIVE_SYNC_LOCK = threading.Lock()
+_BG_LIVE_SYNC_INFLIGHT = set()
+
+
+def _sync_acct_lock_for(aid):
+    key = str(aid or "")
+    with _SYNC_ACCT_LOCKS_GUARD:
+        lock = _SYNC_ACCT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SYNC_ACCT_LOCKS[key] = lock
+        return lock
+
+
+def _spawn_async_live_sync(acc, cfg):
+    """非阻塞异步触发单账号单飞 WAL/解密库同步，供 /api/changes HTTP 线程毫秒返回。"""
+    aid = str((acc or {}).get("id") or "")
+    if not aid or not is_account_sync_enabled(acc):
+        return False
+    with _BG_LIVE_SYNC_LOCK:
+        if aid in _BG_LIVE_SYNC_INFLIGHT:
+            return False
+        _BG_LIVE_SYNC_INFLIGHT.add(aid)
+
+    def _run():
+        try:
+            if front_is_busy():
+                return
+            sync_live_db(acc, cfg, background=True)
+        except Exception:
+            pass
+        finally:
+            with _BG_LIVE_SYNC_LOCK:
+                _BG_LIVE_SYNC_INFLIGHT.discard(aid)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
 def sync_live_db(acc, cfg, background=False):
     """有写入则把 WAL 已提交页增量补进纯净解密库；失败/结构变化/库不健康则整库重解。
 
-    v2.5.0 微锁架构：
+    v2.7.0 单飞 + 微锁架构：
+    - 按账号单飞互斥锁（_sync_acct_lock_for）：同一账号全进程同时只允许 1 路执行同步，其余后台并发直接返回 syncing，彻底杜绝 5 路线程互踩引发 31s~191s 解密雪崩；
     - WAL 页 AES 解密、整库全量解密（_full_decrypt_message_db）与侧车索引更新均在 db_lock 之外完成；
-    - db_lock 仅在最后写页/原子替换 dec/message.db 时短持几毫秒，彻底根治 25s 锁超时与后台互卡；
-    - background=True 时拿不到锁立刻 BusySkip（后台让路给前台），且严禁自动扫企微内存。
+    - WAL 增量补丁去除高频同步 os.fsync（保留 flush + 逐页回滚）且 quick_check 按账号 60 秒节流抽检；
+    - background=True 时拿不到锁立刻返回/让路，且严禁自动扫企微内存。
     """
-    t0 = time.perf_counter()
-    LIVE_STATE.mkdir(parents=True, exist_ok=True)
-    state_path = LIVE_STATE / f"{acc['id']}.json"
-    dec = Path(acc["decrypted_dir"]) / "message.db"
-    sig = live_signature(acc)
+    aid = str(acc.get("id") or "")
+    acct_lock = _sync_acct_lock_for(aid)
+    acquired = acct_lock.acquire(blocking=False) if background else acct_lock.acquire(timeout=12.0)
+    if not acquired:
+        return False, "syncing"
     try:
-        previous = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        previous = {}
-    db_healthy = _dec_db_is_clean_and_healthy(acc, dec)
-    if (db_healthy
-            and previous.get("main") == list(sig["main"])
-            and previous.get("wal") == list(sig["wal"])):
-        return False, "unchanged"
-
-    wal_stamp = _wal_commit_stamp(acc)
-    if (db_healthy
-            and previous.get("main") == list(sig["main"])
-            and previous.get("wal_stamp") == list(wal_stamp)):
-        # 企微仅 touch 了 WAL mtime 或写入未提交帧，实际已提交事务零变化 → 直接跳过补丁与 quick_check
-        previous["wal"] = list(sig["wal"])
-        previous["synced_at"] = time.time()
+        t0 = time.perf_counter()
+        LIVE_STATE.mkdir(parents=True, exist_ok=True)
+        state_path = LIVE_STATE / f"{aid}.json"
+        dec = Path(acc["decrypted_dir"]) / "message.db"
+        sig = live_signature(acc)
         try:
-            _atomic_write_text(state_path, json.dumps(previous, ensure_ascii=False))
+            previous = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = {}
+        db_healthy = _dec_db_is_clean_and_healthy(acc, dec)
+        if (db_healthy
+                and previous.get("main") == list(sig["main"])
+                and previous.get("wal") == list(sig["wal"])):
+            return False, "unchanged"
+
+        wal_stamp = _wal_commit_stamp(acc)
+        if (db_healthy
+                and previous.get("main") == list(sig["main"])
+                and previous.get("wal_stamp") == list(wal_stamp)):
+            # 企微仅 touch 了 WAL mtime 或写入未提交帧，实际已提交事务零变化 → 直接跳过补丁与 quick_check
+            previous["wal"] = list(sig["wal"])
+            previous["synced_at"] = time.time()
+            try:
+                _atomic_write_text(state_path, json.dumps(previous, ensure_ascii=False))
+            except OSError:
+                pass
+            return False, "unchanged"
+
+        generation, commit_size, pages = _wal_committed(acc)
+        same_main_for_new_wal = (
+            not previous.get("generation")
+            and previous.get("main") == list(sig["main"])
+        )
+        can_patch = bool(
+            db_healthy and dec.exists() and generation and pages and commit_size
+            and (previous.get("generation") == generation or same_main_for_new_wal)
+            and previous.get("main_size") == sig["main"][0]
+            and acc.get("key")
+        )
+        method = "wal"
+        decrypted_pages = None
+        if can_patch:
+            # 锁外预解密 WAL 已提交页，避免把 CPU 计算带进全局 db_lock
+            try:
+                from wxwork_crypto import decrypt_page, has_plain_header_fragment
+                key = bytes.fromhex(acc["key"])
+                if 1 in pages and not has_plain_header_fragment(pages[1]):
+                    can_patch = False
+                else:
+                    decrypted_pages = {
+                        number: decrypt_page(key, page, number)
+                        for number, page in sorted(pages.items())
+                    }
+            except Exception:
+                can_patch = False
+
+        patched_ok = False
+        if can_patch and decrypted_pages:
+            with db_lock(background=background):
+                size_before = dec.stat().st_size
+                prev_pages = int(previous.get("pages") or 0)
+                expected_before = (prev_pages * PAGE_SZ) if prev_pages else sig["main"][0]
+                if size_before != expected_before and size_before != sig["main"][0]:
+                    # 解密库尺寸与原库/上轮页数不符，禁止做页级补丁，退回整库重解
+                    can_patch = False
+                if can_patch:
+                    peak_before = 0
+                    try:
+                        probe = connect_readonly(dec, immutable=True)
+                        try:
+                            peak_before = int(probe.execute(
+                                "SELECT COALESCE(MAX(message_id),0) FROM message_table"
+                            ).fetchone()[0] or 0)
+                        finally:
+                            probe.close()
+                    except (OSError, sqlite3.Error, ValueError):
+                        peak_before = 0
+                    old_pages = {}
+                    try:
+                        grown = commit_size - size_before // PAGE_SZ
+                        if grown > 0 and any(n not in decrypted_pages for n in
+                                             range(size_before // PAGE_SZ + 1, commit_size + 1)):
+                            raise ValueError("WAL 缺少新增页，退回整库重解")
+                        with dec.open("r+b") as handle:
+                            for number, plain_page in decrypted_pages.items():
+                                offset = (number - 1) * PAGE_SZ
+                                if offset >= size_before:
+                                    old_pages[number] = b""
+                                else:
+                                    handle.seek(offset)
+                                    old_pages[number] = handle.read(PAGE_SZ)
+                                handle.seek(offset)
+                                handle.write(plain_page)
+                            handle.truncate(commit_size * PAGE_SZ)
+                            handle.seek(28)
+                            handle.write(commit_size.to_bytes(4, "big"))
+                            handle.flush()
+                        connection = connect_readonly(dec, immutable=True)
+                        try:
+                            # 校验：补丁后必须可读、有消息、最大 message_id 不倒退；quick_check 按账号 60s 节流抽检
+                            row = connection.execute(
+                                "SELECT COALESCE(MAX(message_id),0), COUNT(*) "
+                                "FROM message_table").fetchone()
+                            if not row or (peak_before > 0 and int(row[1] or 0) == 0):
+                                raise ValueError("WAL 补丁后解密库无消息，退回整库重解")
+                            if int(row[0] or 0) < peak_before:
+                                raise ValueError(
+                                    "WAL 补丁后最大 message_id 倒退，退回整库重解")
+                            now_qc = time.monotonic()
+                            if (dec.stat().st_size <= 64 * 1024 * 1024
+                                    and (grown > 0 or now_qc - _LAST_QC_AT.get(aid, 0.0) >= 60.0)):
+                                qc = [r[0] for r in connection.execute(
+                                    'PRAGMA quick_check("message_table")')]
+                                if qc != ["ok"]:
+                                    raise ValueError(f"WAL 补丁后 quick_check 失败: {qc[:2]}")
+                                _LAST_QC_AT[aid] = now_qc
+                        finally:
+                            connection.close()
+                        _mark_dec_updated(acc)
+                        try:
+                            _st_dec = dec.stat()
+                            with _DEC_META_LOCK:
+                                _DEC_HEALTH_CACHE[(str(dec), _st_dec.st_size, _st_dec.st_mtime_ns)] = True
+                        except OSError:
+                            pass
+                        patched_ok = True
+                    except Exception:
+                        # 逐页回滚，绝不让一次失败的补丁破坏已解密的库
+                        try:
+                            with dec.open("r+b") as handle:
+                                for number, buffer in old_pages.items():
+                                    handle.seek((number - 1) * PAGE_SZ)
+                                    handle.write(buffer)
+                                handle.truncate(size_before)
+                                handle.flush()
+                        except OSError:
+                            pass
+                        can_patch = False
+
+        if patched_ok:
+            # 侧车索引在 db_lock 之外增量追平（自带独立 _idx_lock_for），绝不拉长全局锁持有时间
+            _ensure_message_index(acc, cfg, allow_repair=False)
+        else:
+            # 整库重解全程在 db_lock 之外执行；_full_decrypt_message_db 仅在最后 <5ms 替换文件时短持 db_lock
+            now = time.monotonic()
+            cooldown = 20 if (background and db_healthy) else 2
+            with _LIVE_FULL_LOCK:
+                last = _LAST_FULL.get(aid, 0)
+                if now - last < cooldown:
+                    # 不写 state（下一轮会重试），绝不假装「已同步」
+                    return False, "pending"
+                _LAST_FULL[aid] = now
+            sig = live_signature(acc)
+            _full_decrypt_message_db(acc, cfg, background=background)
+            generation, commit_size, _ = _wal_committed(acc)
+            wal_stamp = _wal_commit_stamp(acc)
+            method = "full"
+
+        # 不清 _MSG_INDEX：版本号/水印变化触发「旧快照先回 + 后台重建」，HTTP 不陪跑。
+        pages_now = commit_size or (dec.stat().st_size // PAGE_SZ if dec.exists() else 0)
+        state = {"main": list(sig["main"]), "wal": list(sig["wal"]),
+                 "wal_stamp": list(wal_stamp),
+                 "main_size": sig["main"][0], "generation": generation or "",
+                 "pages": pages_now, "synced_at": time.time()}
+        try:
+            _atomic_write_text(state_path, json.dumps(state, ensure_ascii=False))
         except OSError:
             pass
-        return False, "unchanged"
-
-    generation, commit_size, pages = _wal_committed(acc)
-    same_main_for_new_wal = (
-        not previous.get("generation")
-        and previous.get("main") == list(sig["main"])
-    )
-    can_patch = bool(
-        db_healthy and dec.exists() and generation and pages and commit_size
-        and (previous.get("generation") == generation or same_main_for_new_wal)
-        and previous.get("main_size") == sig["main"][0]
-        and acc.get("key")
-    )
-    method = "wal"
-    decrypted_pages = None
-    if can_patch:
-        # 锁外预解密 WAL 已提交页，避免把 CPU 计算带进全局 db_lock
-        try:
-            from wxwork_crypto import decrypt_page, has_plain_header_fragment
-            key = bytes.fromhex(acc["key"])
-            if 1 in pages and not has_plain_header_fragment(pages[1]):
-                can_patch = False
-            else:
-                decrypted_pages = {
-                    number: decrypt_page(key, page, number)
-                    for number, page in sorted(pages.items())
-                }
-        except Exception:
-            can_patch = False
-
-    patched_ok = False
-    if can_patch and decrypted_pages:
-        with db_lock(background=background):
-            size_before = dec.stat().st_size
-            prev_pages = int(previous.get("pages") or 0)
-            expected_before = (prev_pages * PAGE_SZ) if prev_pages else sig["main"][0]
-            if size_before != expected_before and size_before != sig["main"][0]:
-                # 解密库尺寸与原库/上轮页数不符，禁止做页级补丁，退回整库重解
-                can_patch = False
-            if can_patch:
-                peak_before = 0
-                try:
-                    probe = connect_readonly(dec, immutable=True)
-                    try:
-                        peak_before = int(probe.execute(
-                            "SELECT COALESCE(MAX(message_id),0) FROM message_table"
-                        ).fetchone()[0] or 0)
-                    finally:
-                        probe.close()
-                except (OSError, sqlite3.Error, ValueError):
-                    peak_before = 0
-                old_pages = {}
-                try:
-                    grown = commit_size - size_before // PAGE_SZ
-                    if grown > 0 and any(n not in decrypted_pages for n in
-                                         range(size_before // PAGE_SZ + 1, commit_size + 1)):
-                        raise ValueError("WAL 缺少新增页，退回整库重解")
-                    with dec.open("r+b") as handle:
-                        for number, plain_page in decrypted_pages.items():
-                            offset = (number - 1) * PAGE_SZ
-                            if offset >= size_before:
-                                old_pages[number] = b""
-                            else:
-                                handle.seek(offset)
-                                old_pages[number] = handle.read(PAGE_SZ)
-                            handle.seek(offset)
-                            handle.write(plain_page)
-                        handle.truncate(commit_size * PAGE_SZ)
-                        handle.seek(28)
-                        handle.write(commit_size.to_bytes(4, "big"))
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    connection = connect_readonly(dec, immutable=True)
-                    try:
-                        # 校验：补丁后必须可读、有消息、最大 message_id 不倒退，中小库附加 quick_check
-                        row = connection.execute(
-                            "SELECT COALESCE(MAX(message_id),0), COUNT(*) "
-                            "FROM message_table").fetchone()
-                        if not row or (peak_before > 0 and int(row[1] or 0) == 0):
-                            raise ValueError("WAL 补丁后解密库无消息，退回整库重解")
-                        if int(row[0] or 0) < peak_before:
-                            raise ValueError(
-                                "WAL 补丁后最大 message_id 倒退，退回整库重解")
-                        if dec.stat().st_size <= 64 * 1024 * 1024:
-                            qc = [r[0] for r in connection.execute(
-                                'PRAGMA quick_check("message_table")')]
-                            if qc != ["ok"]:
-                                raise ValueError(f"WAL 补丁后 quick_check 失败: {qc[:2]}")
-                    finally:
-                        connection.close()
-                    _mark_dec_updated(acc)
-                    try:
-                        _st_dec = dec.stat()
-                        with _DEC_META_LOCK:
-                            _DEC_HEALTH_CACHE[(str(dec), _st_dec.st_size, _st_dec.st_mtime_ns)] = True
-                    except OSError:
-                        pass
-                    patched_ok = True
-                except Exception:
-                    # 逐页回滚，绝不让一次失败的补丁破坏已解密的库
-                    try:
-                        with dec.open("r+b") as handle:
-                            for number, buffer in old_pages.items():
-                                handle.seek((number - 1) * PAGE_SZ)
-                                handle.write(buffer)
-                            handle.truncate(size_before)
-                            handle.flush()
-                            os.fsync(handle.fileno())
-                    except OSError:
-                        pass
-                    can_patch = False
-
-    if patched_ok:
-        # 侧车索引在 db_lock 之外增量追平（自带独立 _idx_lock_for），绝不拉长全局锁持有时间
-        _ensure_message_index(acc, cfg, allow_repair=False)
-    else:
-        # 整库重解全程在 db_lock 之外执行；_full_decrypt_message_db 仅在最后 <5ms 替换文件时短持 db_lock
-        now = time.monotonic()
-        cooldown = 20 if (background and db_healthy) else 2
-        with _LIVE_FULL_LOCK:
-            last = _LAST_FULL.get(acc["id"], 0)
-            if now - last < cooldown:
-                # 不写 state（下一轮会重试），绝不假装「已同步」
-                return False, "pending"
-            _LAST_FULL[acc["id"]] = now
-        sig = live_signature(acc)
-        _full_decrypt_message_db(acc, cfg, background=background)
-        generation, commit_size, _ = _wal_committed(acc)
-        wal_stamp = _wal_commit_stamp(acc)
-        method = "full"
-
-    # 不清 _MSG_INDEX：版本号/水印变化触发「旧快照先回 + 后台重建」，HTTP 不陪跑。
-    pages_now = commit_size or (dec.stat().st_size // PAGE_SZ if dec.exists() else 0)
-    state = {"main": list(sig["main"]), "wal": list(sig["wal"]),
-             "wal_stamp": list(wal_stamp),
-             "main_size": sig["main"][0], "generation": generation or "",
-             "pages": pages_now, "synced_at": time.time()}
-    try:
-        _atomic_write_text(state_path, json.dumps(state, ensure_ascii=False))
-    except OSError:
-        pass
-    _log_perf_slow("sync_live_db", time.perf_counter() - t0,
-                   f"acc={acc.get('id')} method={method} bg={background}")
-    return True, method
+        _log_perf_slow("sync_live_db", time.perf_counter() - t0,
+                       f"acc={aid} method={method} bg={background}")
+        return True, method
+    finally:
+        acct_lock.release()
 
 
 def check_changes(cfg, acc, cid, last_id=""):
-    """前端 10 秒轮询：非阻塞水印检查 + WAL 增量补丁 + 侧车索引只读两条 SQL，绝不抢前台锁。"""
+    """前端 10 秒轮询：绝不在 HTTP 线程里同步解密，永不触发 20 秒超时。
+
+    - 若该企业已关闭自动同步（sync_enabled=False）：0 读盘秒回 paused=True；
+    - 若原库/WAL 有新写入：仅异步唤醒单飞后台同步，本轮毫秒返回 method="syncing"，下轮自动拉取新消息；
+    - 同时通过侧车索引库执行 2 条只读 SQL（<3ms）即时感知已落盘的新消息。
+    """
+    if not is_account_sync_enabled(acc):
+        return {
+            "ok": True, "changed": False, "paused": True, "method": "paused",
+            "last_updated": time.strftime("%H:%M:%S"),
+        }
+    method = "unchanged"
     try:
-        changed, method = sync_live_db(acc, cfg, background=True)
-    except BusySkip:
-        return {"ok": True, "changed": False, "busy": True, "method": "busy",
-                "last_updated": time.strftime("%H:%M:%S")}
-    except Exception as exc:
-        return {"ok": False, "changed": False, "error": str(exc),
-                "last_updated": time.strftime("%H:%M:%S")}
+        dec = Path(acc["decrypted_dir"]) / "message.db"
+        state_path = LIVE_STATE / f"{acc['id']}.json"
+        sig = live_signature(acc)
+        try:
+            previous = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = {}
+        db_healthy = _dec_db_is_clean_and_healthy(acc, dec)
+        if (not db_healthy
+                or previous.get("main") != list(sig["main"])
+                or previous.get("wal") != list(sig["wal"])):
+            _spawn_async_live_sync(acc, cfg)
+            method = "syncing"
+    except Exception:
+        method = "unchanged"
     try:
         db = _dec_message_db(acc, cfg)
         used_idx = _ensure_message_index(acc, cfg, allow_repair=False)
@@ -6726,7 +7010,7 @@ def check_changes(cfg, acc, cid, last_id=""):
     except Exception as exc:
         return {"ok": False, "changed": False, "error": str(exc),
                 "last_updated": time.strftime("%H:%M:%S")}
-    return {"ok": True, "changed": bool(changed or (last_id and current_id != str(last_id))),
+    return {"ok": True, "changed": bool(last_id and current_id != str(last_id)),
             "method": method, "total": total, "last_id": current_id,
             "last_time": last_time, "last_updated": time.strftime("%H:%M:%S")}
 
@@ -8864,6 +9148,10 @@ def codex_status():
         health = _root_health_cached(cfg)
         default = health["codex"]
         running_projects = [p for p in projects if p.get("status") == "running"]
+        paused_aids = {
+            str(a.get("id")) for a in (cfg.get("accounts") or [])
+            if not is_account_sync_enabled(a)
+        }
         need_lookup = any(
             not str(e.get("name") or "").strip()
             or str(e.get("name") or "").strip() == str(e.get("cid") or "")
@@ -8885,7 +9173,7 @@ def codex_status():
                               time.localtime(_CODEX_LAST_TICK["at"]))
                               if _CODEX_LAST_TICK["at"] else "—"),
                 "projects": [
-                    (lambda _si, _fr: {
+                    (lambda _si, _fr, _pa: {
                         **dict(p),
                         "scopes": _codex_public_scopes(cfg, p, conv_names),
                         "stage_info": _si,
@@ -8893,8 +9181,11 @@ def codex_status():
                         "stage_status": _si.get("stage_status") or "",
                         "stages": _si.get("stages") or [],
                         "delivery_freshness": _fr,
+                        "account_sync_paused": bool(_pa),
+                        "paused_accounts": _pa,
                     })(parse_project_stages(p.get("folder")),
-                       evaluate_delivery_freshness(p, cfg=cfg))
+                       evaluate_delivery_freshness(p, cfg=cfg),
+                       [str(a) for a in (p.get("accounts") or []) if str(a) in paused_aids])
                     for p in running_projects
                 ],
                 "count": len(running_projects)}
@@ -10301,12 +10592,16 @@ def _cache_recent_norm_names(acc, cfg=None, window_s=900):
     return names
 
 
+_CODEX_STALE_PROJ_CHECK = {}
+
+
 def codex_tick(background=False):
     """后台 3 秒心跳。background=True 时遇前台忙/锁忙立即让路，绝不长时间占锁阻塞前台按钮。
 
-    - 解密库同步与只读指纹检测在 codex_lock 外执行，绝不因长解密阻塞前台按钮
-    - 写活目录按「单项目微锁」持有 codex_lock，每处理完 1 个项目立刻释放并检测 front_is_busy() 让路
-    - 含模糊缩略图（blurry_thumbs>0）的项目 8s 冷却即时追高清；仅含历史 missing 的项目做 120s 节流且每轮最多 2 个，彻底杜绝企微收图引发 10 项目同时重导风暴
+    - 自动尊重企业级 sync_enabled 开关：暂停同步的企业在后台零扫描、零解密；
+    - 解密库同步与只读指纹检测在 codex_lock 外执行，绝不因长解密阻塞前台按钮；
+    - 超过 24 小时无新消息的陈旧项目自动切换 30 秒低频节流核对，减少无效 SQL/IO；
+    - 写活目录按「单项目微锁」持有 codex_lock，每处理完 1 个项目立刻释放并检测 front_is_busy() 让路。
     """
     _CODEX_LAST_TICK["at"] = time.time()
     _CODEX_LAST_TICK["runs"] += 1
@@ -10324,12 +10619,16 @@ def codex_tick(background=False):
         if not projects:
             return {"checked": 0, "refreshed": [], "skipped": [], "accounts": {}}
 
-        # ① 每个账号只读一次原始库 / WAL 水印
+        # ① 每个开启同步的账号只读一次原始库 / WAL 水印；暂停同步的企业在后台直接跳过（0 读盘）
         account_sigs = {}
+        paused_aids = set()
         all_aids = sorted({a for p in projects for a in (p.get("accounts") or [])})
         for aid in all_aids:
             acc = _find_acc(cfg, aid)
             if acc is None:
+                continue
+            if background and not is_account_sync_enabled(acc):
+                paused_aids.add(aid)
                 continue
             try:
                 sig = live_signature(acc)
@@ -10337,15 +10636,14 @@ def codex_tick(background=False):
             except (OSError, ValueError, KeyError):
                 continue
 
-        # ② 每个账号最多扫一次 Cache 目录指纹，避免 10 个项目重复扫描；
-        #    含 blurry_thumbs>0 的项目 8s 冷却（企微点开大图立刻自动升级高清）；
-        #    仅含历史 missing>0 的项目 120s 冷却且单轮最多 2 个，彻底杜绝无关聊天收图触发 10 项目同时重导风暴。
+        # ② 每个开启同步的账号最多扫一次 Cache 目录指纹（内置 5s TTL + 目录 mtime 预检），避免重复扫描
         acct_cache_fp = {}
         need_cache_aids = {
             a for p in projects
             if int((p.get("stats") or {}).get("blurry_thumbs") or 0) > 0
             or int((p.get("stats") or {}).get("missing") or 0) > 0
             for a in (p.get("accounts") or [])
+            if a in account_sigs
         }
         for aid in sorted(need_cache_aids):
             acc = _find_acc(cfg, aid)
@@ -10429,7 +10727,7 @@ def codex_tick(background=False):
                                 for p in related):
                 needs_sync.add(aid)
 
-        # ③ 解密库同步在 codex_lock 之外运行（sync_live_db 内部自带 db_lock 且整库重解不占锁），
+        # ③ 解密库同步在 codex_lock 之外运行（sync_live_db 内部自带单飞锁与微锁），
         #    前台按钮点击时立即让路，绝不再出现 25s 锁超时。
         sync_result = {}
         for aid in sorted(needs_sync):
@@ -10442,6 +10740,9 @@ def codex_tick(background=False):
                 continue
             try:
                 changed_db, method = sync_live_db(acc, cfg, background=background)
+                if method == "syncing":
+                    sync_result[aid] = {"ok": False, "soft": True, "reason": "该账号正由其他线程同步中"}
+                    continue
                 if method == "pending":
                     _CODEX_PENDING_COOLDOWN[aid] = time.monotonic() + 20
                     raise BusySkip("整库重解节流冷却中，后台下轮补跑")
@@ -10465,7 +10766,7 @@ def codex_tick(background=False):
                 _codex_log(f"账号 {aid} 解密库同步失败：{exc}（下轮自动补跑）")
             _CODEX_LAST_TICK["at"] = time.time()
 
-        # ④ 逐项目检查：只读指纹无锁快返；真需重导的项目用「单项目微锁」逐个落盘并随时给前台让路
+        # ④ 逐项目检查：只读指纹无锁快返；24h+ 陈旧项目 30s 省电低频复核；真需重导的项目用「单项目微锁」落盘
         refreshed, skipped = [], []
         meta_updates = {pid_k: {"cache_fp": cfp_v} for pid_k, cfp_v in stale_cache_fp_updates.items()}
         yielded_front = False
@@ -10477,6 +10778,9 @@ def codex_tick(background=False):
             pid = project["id"]
             aids = [a for a in (project.get("accounts") or [])
                     if a in account_sigs]
+            if not aids:
+                skipped.append(pid)
+                continue
             failed = [a for a in aids
                       if a in sync_result and not sync_result[a]["ok"]
                       and not sync_result[a].get("soft")]
@@ -10496,6 +10800,15 @@ def codex_tick(background=False):
             if not project.get("sync_pending") and not stale_sig and not has_cache_upgrade:
                 skipped.append(pid)
                 continue
+            # 超过 24 小时无新消息的陈旧项目：账号因其它群来消息触发 stale_sig 时，每 30 秒核一次避免高频刷盘
+            msg_age_proj = now_wall - float(project.get("latest_msg_ts") or 0)
+            if (background and msg_age_proj > 86400
+                    and not project.get("sync_pending") and not has_cache_upgrade):
+                last_chk = _CODEX_STALE_PROJ_CHECK.get(pid, 0.0)
+                if now_mono - last_chk < 30.0:
+                    skipped.append(pid)
+                    continue
+                _CODEX_STALE_PROJ_CHECK[pid] = now_mono
             fingerprint = _codex_project_fingerprint(cfg, project)
             if (fingerprint == project.get("conv_fingerprint")
                     and not project.get("sync_pending")
