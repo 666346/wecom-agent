@@ -70,14 +70,32 @@ def main():
         if key.upper() == "PYTHONPATH":
             env.pop(key, None)   # -E 已经隔离，再彻底清一次
 
-    # 走 Windows Shell 启动链路（与桌面启动器一致）：WScript.Shell.Run 拉起的
-    # pythonw 是独立进程，不会随本脚本/工具会话退出而被清理。
-    launcher = ROOT / "launch_web.vbs"
-    proc = subprocess.Popen(
-        ["wscript.exe", "//B", str(launcher)],
-        cwd=str(ROOT), env=env, creationflags=_NO_WINDOW,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, close_fds=True)
+    # 优先直接以完全脱离父 Job Object 的独立 pythonw.exe -E 启动（避免自动化壳退出时连带杀掉 8765）；
+    # 若环境禁止 BREAKAWAY，则平滑退回 wscript.exe launch_web.vbs。
+    _DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    _NEW_GRP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    _BREAKAWAY = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    launcher = PYW if PYW.is_file() else (ROOT / "launch_web.vbs")
+    proc = None
+    if PYW.is_file():
+        for flags in (_NO_WINDOW | _DETACHED | _NEW_GRP | _BREAKAWAY,
+                      _NO_WINDOW | _DETACHED | _NEW_GRP):
+            try:
+                proc = subprocess.Popen(
+                    [str(PYW), "-E", "-X", "utf8", str(APP)],
+                    cwd=str(ROOT), env=env, creationflags=flags,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, close_fds=True)
+                break
+            except OSError:
+                proc = None
+    if proc is None:
+        launcher = ROOT / "launch_web.vbs"
+        proc = subprocess.Popen(
+            ["wscript.exe", "//B", str(launcher)],
+            cwd=str(ROOT), env=env, creationflags=_NO_WINDOW | _DETACHED | _NEW_GRP,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True)
 
     for _ in range(80):
         if health():

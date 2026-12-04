@@ -5,6 +5,7 @@
 只监听 127.0.0.1:8765，不对外网开放；复用现有 .venv 与 wecom_tools.py。
 用标准库 http.server，无需额外安装 FastAPI / Flask / Streamlit。
 """
+import gzip
 import json
 import os
 import queue
@@ -47,11 +48,29 @@ SYNC_LOCK = threading.Lock()
 SERVER = None
 
 
+def _rotate_log_if_needed(path, max_bytes=1024 * 1024, backups=2):
+    """日志文件超过 1MB 自动轮转（保留 .1/.2 历史），防止单文件无限膨胀。"""
+    p = Path(path)
+    try:
+        if p.is_file() and p.stat().st_size >= max_bytes:
+            for idx in range(backups, 0, -1):
+                src = p.with_name(f"{p.name}.{idx - 1}") if idx > 1 else p
+                dst = p.with_name(f"{p.name}.{idx}")
+                if src.is_file():
+                    try:
+                        os.replace(src, dst)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 def log(message):
     line = f"[{time.strftime('%H:%M:%S')}] {message}"
     with LOG_LOCK:
         LOG_BUFFER.append(line)
         try:
+            _rotate_log_if_needed(LOG_FILE, max_bytes=1024 * 1024, backups=2)
             with LOG_FILE.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
         except OSError:
@@ -450,8 +469,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, body, content_type):
         data = body if isinstance(body, bytes) else str(body).encode("utf-8")
+        use_gzip = (
+            len(data) >= 1024
+            and ("json" in content_type or "text/" in content_type)
+            and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+        )
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=4)
         self.send_response(code)
         self.send_header("Content-Type", content_type)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control",
                          "no-store, no-cache, must-revalidate, max-age=0")
@@ -464,7 +493,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _json(self, obj, code=200):
-        self._send(code, json.dumps(obj, ensure_ascii=False, indent=2),
+        # 紧凑序列化（去掉 indent=2 空白膨胀，单次 /api/codex/status 再省 35% 体积与 3 倍 CPU）
+        self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")),
                    "application/json; charset=utf-8")
 
     def _send_zip(self, target):
@@ -527,7 +557,8 @@ class Handler(BaseHTTPRequestHandler):
                                      os.environ.get("PYTHONPATH", "").lower()),
                     })
                 if path == "/api/codex/status":
-                    return self._json(T.codex_status())
+                    bypass = query.get("fresh", ["0"])[0] in ("1", "true")
+                    return self._json(T.codex_status(bypass_cache=bypass))
                 if path == "/api/status":
                     # 100% 只读后台已算好的内存快照：HTTP 线程零 stat / 零子进程
                     with _STATUS_LOCK:
@@ -538,11 +569,17 @@ class Handler(BaseHTTPRequestHandler):
                                                "total_accounts": 0})
                 if path == "/api/conversations":
                     # 只读会话缓存快照，高频轮询 100% 无锁、毫秒返回；
-                    # 若指定企业原库 WAL 有新写入，静默在后台补一次非阻塞 WAL 同步以便新私聊秒现身
+                    # 若该企业已在 codex_worker 活跃监控下则不另起后台线程撞车，否则按 15s 节流补一次非阻塞 WAL 同步
                     cfg_cv = T.load_config()
                     req_acc = query.get("account", [""])[0].strip()
                     if req_acc and not T.front_is_busy():
-                        _trigger_bg_wal_sync(cfg_cv, req_acc)
+                        codex_alive = (time.time() - float(T._CODEX_LAST_TICK.get("at") or 0)) < 15.0
+                        monitored_by_codex = any(
+                            p.get("status") == "running" and req_acc in (p.get("accounts") or [])
+                            for p in (cfg_cv.get("codex_projects") or [])
+                        )
+                        if not (codex_alive and monitored_by_codex):
+                            _trigger_bg_wal_sync(cfg_cv, req_acc)
                     return self._json(T.list_conversations_cached(cfg_cv))
                 if path == "/api/preview":
                     cid = query.get("cid", [""])[0]
@@ -682,6 +719,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(T.codex_toggle_lock(
                             body.get("id") or "", body.get("cid"),
                             body.get("locked")))
+                if path == "/api/codex/purify-dm":
+                    with T.front_busy():
+                        return self._json(T.codex_purify_dm(
+                            body.get("project_id") or body.get("id") or "",
+                            mode=str(body.get("mode") or "window"),
+                        ))
                 if path == "/api/codex/add-scope":
                     pid = str(body.get("project_id") or body.get("id") or "")
                     cid_s = str(body.get("cid") or "")
@@ -698,21 +741,25 @@ class Handler(BaseHTTPRequestHandler):
                     )})
                 if path == "/api/codex/audit-delivery":
                     with T.front_busy():
-                        return self._json(T.codex_audit_delivery(
-                            body.get("project_id") or body.get("id") or "",
-                            clean=bool(body.get("clean")),
-                        ))
+                        pid_ad = body.get("project_id") or body.get("id") or ""
+                        res_ad = T.codex_audit_delivery(pid_ad, clean=bool(body.get("clean")))
+                        T.invalidate_delivery_dir_cache()
+                        T.invalidate_codex_status_cache()
+                        return self._json(res_ad)
                 if path == "/api/codex/pack-delivery":
                     with T.front_busy():
-                        return self._json(T.codex_pack_delivery(
+                        res_pk = T.codex_pack_delivery(
                             body.get("project_id") or body.get("id") or "",
                             subdir=str(body.get("subdir") or ""),
                             zip_name=str(body.get("zip_name") or ""),
                             open_explorer=bool(body.get("open_explorer", True)),
-                        ))
+                        )
+                        T.invalidate_delivery_dir_cache()
+                        T.invalidate_codex_status_cache()
+                        return self._json(res_pk)
                 if path == "/api/codex/watermark-preview":
                     with T.front_busy():
-                        return self._json(T.codex_watermark_preview(
+                        res_wm = T.codex_watermark_preview(
                             body.get("project_id") or body.get("id") or "",
                             subdir=str(body.get("subdir") or ""),
                             text=str(body.get("text") or ""),
@@ -721,7 +768,10 @@ class Handler(BaseHTTPRequestHandler):
                             open_explorer=bool(body.get("open_explorer", True)),
                             only_files=body.get("only_files"),
                             clean_out=bool(body.get("clean_out", False)),
-                        ))
+                        )
+                        T.invalidate_delivery_dir_cache()
+                        T.invalidate_codex_status_cache()
+                        return self._json(res_wm)
                 if path == "/api/codex/mark-delivered":
                     with T.front_busy():
                         return self._json(T.codex_mark_delivered(
@@ -981,18 +1031,9 @@ def main():
     log("=" * 56)
     log(f"本地服务启动：{url}")
     if sys.platform == "win32":
-        try:
-            import ctypes
-            from ctypes import wintypes
-            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
-            k32 = ctypes.windll.kernel32
-            k32.GetCurrentProcess.restype = wintypes.HANDLE
-            k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-            k32.SetPriorityClass.restype = wintypes.BOOL
-            if k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
-                log("[perf] 后台服务 CPU 优先级已设为 BelowNormal，绝不抢占企业微信前台资源")
-        except Exception:
-            pass
+        # v2.9.2：取消进程级 BelowNormal 降权（内存 >85% 换页时低优先级进程会被饿死 60~74s 触发心跳停滞），
+        # 保持默认 NORMAL 调度优先级，依靠单飞微锁与轻量化缓存杜绝抢占前台。
+        log("[perf] 本地服务保持 NORMAL 正常调度优先级（已关闭进程级 BelowNormal，杜绝高内存换页饿死停滞）")
     _sb = T.sandbox_status()
     log(f"[sandbox] sitecustomize_loaded={_sb['shim_loaded']} "
         f"restored_delete_primitives={_sb['restored']} "
@@ -1001,11 +1042,15 @@ def main():
         # 后台异步启动初始化：HTTP 端口先秒级就绪（/api/health < 0.3s），绝不再阻塞 launch_web.vbs 与浏览器
         _cfg_boot = None
         try:
+            # 启动时先对已超 1MB 的历史日志执行一次温和轮转
+            for _lf in (LOG_FILE, RUNTIME / "codex_sync.log", RUNTIME / "slow_requests.log"):
+                _rotate_log_if_needed(_lf, max_bytes=1024 * 1024, backups=2)
             _cfg_boot = T.load_config()
-            _tmp_root = RUNTIME / "tmp_export"
             _freed_bytes, _removed_dirs = 0, 0
-            if _tmp_root.is_dir():
-                _cutoff = time.time() - 7200
+            _cutoff = time.time() - 7200
+            for _tmp_root in (RUNTIME / "tmp_export", RUNTIME / "tmp_export_live"):
+                if not _tmp_root.is_dir():
+                    continue
                 for _child in list(_tmp_root.iterdir()):
                     try:
                         if _child.stat().st_mtime < _cutoff:

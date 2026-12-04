@@ -156,12 +156,20 @@ def decrypt_database(db_path, out_path, raw_key, *, reader=None):
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(prefix=".wecom-", suffix=".db", dir=parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
+        # 整块内存缓冲写入（避免 3900 次 4KB 小块随机写盘触发 Defender 扫盘与磁盘抖动）
+        if plain:
+            out_buf = data
+        else:
+            out_buf = bytearray(len(data))
             for offset in range(0, len(data), PAGE_SZ):
                 page = data[offset:offset + PAGE_SZ]
-                stream.write(page if plain else decrypt_page(raw_key, page, offset // PAGE_SZ + 1))
+                out_buf[offset:offset + PAGE_SZ] = decrypt_page(raw_key, page, offset // PAGE_SZ + 1)
+        with os.fdopen(fd, "wb") as stream:
+            mv = memoryview(out_buf)
+            chunk = 2 * 1024 * 1024
+            for off in range(0, len(out_buf), chunk):
+                stream.write(mv[off:off + chunk])
             stream.flush()
-            os.fsync(stream.fileno())
         validate_database(tmp)
         os.replace(tmp, out_path)
     finally:

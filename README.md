@@ -1,6 +1,6 @@
 # WeCom AI 工作台（WeCom Agent Workbench）
 
-[![Release](https://img.shields.io/badge/Release-v2.8.0-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.8.0)
+[![Release](https://img.shields.io/badge/Release-v2.9.2-brightgreen.svg)](https://github.com/666346/wecom-agent/releases/tag/v2.9.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#快速开始)
@@ -46,6 +46,16 @@
   - Tab 2 每张项目卡片顶部实时渲染四态红绿灯徽章：`🟢 成品已是最新` / `🟠 成品落后（新增 N 条/含 M 张图）` / `🟡 疑似客户刚发一半（距末条 <90 秒或含「还有/等一下/发图」）` / `⚪ 待首次交付`；
   - 落后或未发完时自动展示一键「`📋 复制补齐缺口口令`」按钮，并同步写入 `000_状态看板.md` 与开工/续改口令。
 
+- **企微数据库直出「角色身份识别」+ 防跨单混单净化引擎（v2.9.0 ~ v2.9.1）**：
+  - 直接从本地 `session.db` 与 `user.db` 确定性识别每个群成员的真实身份（`👑 [客户·微信]` / `💁 [客服·群主]` / `🧑‍💼 [客服·内部]` / `🧑‍🎨 [本人]`），自动写入 `000_chat.md` 顶部《本单人员角色花名册》、每条消息发言人徽标、`000_状态看板.md` 与项目卡片角色标签，彻底杜绝 AI 把客服或本人误认成需求拍板客户；
+  - 合并客服私聊 + 客户群时自动按客户群 `create_time` 双向裁剪私聊窗口（`[建群前 4h ~ 建群后 1h]`），并提供 `POST /api/codex/purify-dm` 与前端一键「`🧹 一键净化杂单` / `🎯 仅留纯客户群`」，将混入的无关旧杂单附件安全归档至 `_已移出旧私聊杂单/`（零永久删除）；
+  - 开工指令与续改口令首行固定输出**精准绝对路径锚点**（唯一项目根目录、`000_chat.md`、`000_最新变化.md`、`000_状态看板.md`、`交付给客户/` 与唯一绑定群 ID / 客户名 / 群主名），强约束「一窗一单硬隔离」；
+  - 卡片同步展示可选的动态难度视觉/工程质检评分徽章（读取 `000_质检评分单.json` 的 `B/A/S` 级分数与 `PASS/REJECT` 状态）。
+- **极速零卡顿架构 & 零无效重绘前端工作台（v2.9.2）**：
+  - `/api/codex/status` 引入角色轻量摘要缓存（消除每 6 秒 30 万次全表人名深拷贝）、交付目录 15 秒 TTL + 顶层 `mtime` 缓存、2.5 秒状态快照与紧凑 JSON + 透明 `gzip` 压缩，实测轮询延迟从 `147~190ms` 降至 **`3.6~13.9ms`**，传输体积从 `284 KB` 降至 **`15.7 KB`**（瘦身 **94.5%**）；
+  - 前端 `renderCodexList()` 基于 `projects_fp` 实现零无效重绘 Diff：数据未变时 **0 次 DOM 重建**（仅就地更新心跳时间），数据变化时自动保持已展开的 `··· 更多` 下拉菜单不弹关；
+  - WAL 单次读取合并、整库解密改为 2 MB 内存缓冲整块顺序写盘、`PRAGMA quick_check` 移出 `db_lock` 锁外抽检、取消进程级 `BelowNormal` 高内存饥饿降权、1 MB 自动日志轮转与孤儿临时目录全覆盖清扫。
+
 ### 3. 24 小时无黑窗后台常驻
 - 提供 [startup_daemon.vbs](startup_daemon.vbs) 与 [launch_web.vbs](launch_web.vbs)：使用 `pythonw.exe -E -X utf8` 隔离环境静默启动，**0 个黑框控制台窗口、不受外部 `PYTHONPATH`/`sitecustomize` 干扰**；内置 Windows 命名互斥锁（`CreateMutexW`）+ `SO_EXCLUSIVEADDRUSE` 硬防双开互殴，日志按行开关容错彻底根治 `800A0046 没有权限` 弹窗；启动预热全面异步化，`/api/health` 秒级就绪。
 
@@ -53,7 +63,27 @@
 
 ## 版本更新记录
 
-### v2.8.0（当前最新 · 局部返修精准出图水印 + 单目录 mtime 三层缓存 + HTTP 线程优先级隔离）
+### v2.9.2（当前最新 · 极速零卡顿、防跨单角色引擎、一键净化杂单与全量除 Bug）
+- **轮询提速 >13 倍 & 载荷暴瘦 94.5%**：
+  - `_load_room_roles(include_by_name=False)` 拆分轻量缓存模式，卡片摘要不再深拷贝 `user.db` 全量姓名字典（22 单耗时 `57.1ms → 2.44ms`）；
+  - `_delivery_dir_summary()` 新增 15 秒 TTL + 顶层目录 `mtime` 缓存，写成品/盖章/打水印/安检即时失效（22 单耗时 `71.4ms → 2.28ms`）；
+  - `codex_status()` 剥离 `quick_fp`/`cache_fp`/`message_ids`/`signature`/`conv_fingerprint`/`stats.missing_names` 等纯后端废字段并去除 `stage_info.stages` 重复数组，新增 2.5s 快照缓存与 `rev`/`projects_fp` 指纹；`web_app.py` 改用紧凑 JSON 序列化 + 透明 `gzip` 压缩，实测 `/api/codex/status` 从 `190ms / 284 KB` 降至 **`3.6~13.9ms / 15.7 KB`**。
+- **前端 0 无效 DOM 重绘 & 彻底根治「`··· 更多`」菜单 6 秒弹关**：`renderCodexList()` 基于 `projects_fp` + 筛选/搜索/排序签名做精准 Diff，数据未变时仅就地更新 `.hb-time` 心跳文本（0 次 `innerHTML` 重建），数据变化时自动恢复已展开的下拉菜单状态。
+- **根治 51~74 秒同步卡死与 Watchdog 心跳停滞**：
+  - 合并 `_wal_read_state()` 单次扫描 WAL（`77ms → 18.1ms`）；
+  - `decrypt/wxwork_crypto.py` 的 `decrypt_database()` 改为 2 MB 内存缓冲整块顺序写盘，消除 3,900 次 4KB 碎片写与 `os.fsync` 抖动（15.35 MB 整库解密实测 **`222ms`**）；
+  - `sync_live_db()` 将 `SELECT COUNT(*)` 与 `PRAGMA quick_check` 移出 `db_lock` 锁外并 180 秒节流抽检；
+  - `web_app.py` 取消进程级 `BelowNormal` 降权（避免高内存换页时整进程被饿死停滞），`/api/conversations` 在 `codex_worker` 活跃监控下不再另起后台 WAL 线程撞车；稳态实测内存 **`~36 MB`**、**`0` 次看门狗停滞**。
+- **修复全量刷新丢活群 Bug + 冷退避 + 1 MB 自动日志轮转**：
+  - 修复 `refresh()` 全量分支漏调 `_merge_live_convs()` 与漏写 `wal_stamp` 的问题，确保 `session.db` 全部活群 100% 保留；
+  - `codex_tick()` 对库中暂查不到但已有历史快照的项目启用 5 分钟冷退避 + 1 小时日志去重；
+  - 为 `web.log` / `codex_sync.log` / `slow_requests.log` 统一启用 1 MB 自动轮转（保留 `.1`/`.2`），启动清扫补齐 `runtime/tmp_export_live/`，`restart_clean.py` 支持 `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS` 独立启动。
+- **企微数据库角色识别、精准路径口令与防跨单杂讯净化（整合 v2.9.0 ~ v2.9.1）**：
+  - 直读 `session.db` + `user.db` 识别 `[客户·微信]` / `[客服·群主]` / `[客服·内部]` / `[本人]`，自动输出花名册与发言角色徽标；
+  - 合并客服私聊与客户群时按建群时间双向裁剪 `[ct-4h, ct+1h]`，新增 `POST /api/codex/purify-dm` 与前端一键「🧹 一键净化杂单 / 🎯 仅留纯客户群」（旧附件归档至 `_已移出旧私聊杂单/`）；
+  - 开工/续改口令首行强化唯一目录、指定群聊 ID、精确 `000_chat.md` / `000_状态看板.md` / `交付给客户/` 绝对路径锚点，卡片支持读取并展示 `000_质检评分单.json` 动态难度质检评分徽章。
+
+### v2.8.0（局部返修精准出图水印 + 单目录 mtime 三层缓存 + HTTP 线程优先级隔离）
 - **局部返修精准挑图（已过审样稿绝不重发）+ 水印可见度升级**：[tools/watermark_preview.py](tools/watermark_preview.py) 默认不透明度提至 `0.28` 并升级双边高反差暗影描边（浅灰棚拍底图与暗场均清晰可辨防白嫖）；新增 `--include "关键词1,关键词2"` 与 `--clean-out` 参数（同步透传至 `/api/codex/watermark-preview`），局部返修只给客户指定修改的 `1~3` 张必看样稿加水印输出，已满意/已过审的其余视角绝不重发；同步写入开工/续改/补齐缺口全套口令。
 - **彻底解决渲染高负载下 `/api/health` 2.8~5s 卡顿**：`web_app.py` 保持进程 `BelowNormal` 礼让前台的同时，把 HTTP 监听与请求线程提至等效 `Normal`（Win32 `THREAD_PRIORITY_HIGHEST`），并将 `Server.request_queue_size` 从默认 `5` 扩至 `64`、`serve_forever(poll_interval=0.2)`、`status_refresher` 降频至 15 秒，即使 Blender 满载渲染期间 HTTP 响应仍保持毫秒级。
 - **彻底消除单月来图引发的全目录重扫与 624x `realpath` 风暴**：`_cache_dirs_of()` 增加 30 秒 TTL 内存缓存；`_cache_dir_fingerprint()` 升级为三层缓存（10s 账号 TTL + 30s 整组预检 + 单目录 `(路径, mtime_ns)` 缓存），单月目录落盘新图时其余 16 个目录零 `os.scandir` 直接复用摘要；`rescan()` 尊重企业级 `sync_enabled` 开关，不再顺带重解已暂停的冷企业。
@@ -136,7 +166,7 @@ wscript.exe .\startup_daemon.vbs
 
 ```text
 wecom-agent/
-├── web_app.py              本地 HTTP 服务、Win32 单实例互斥锁、异步任务池与后台预热（BelowNormal）
+├── web_app.py              本地 HTTP 服务、Win32 单实例互斥锁、紧凑 JSON+gzip、异步任务池与日志轮转
 ├── web_ui.html             单文件零构建前端工作台（三色版本红绿灯、防白嫖水印按钮、高情商口令模板）
 ├── wecom_tools.py          核心业务层（WAL 微锁同步、需求版本水位核对、水印引擎、活目录、交付安检）
 ├── tools/
